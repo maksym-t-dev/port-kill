@@ -215,7 +215,7 @@ const MOCK_ITEMS: PortItem[] = [
 
 let mockItems = [...MOCK_ITEMS];
 let mockSettings: SettingsDTO = {
-  hotkey: "Ctrl+Shift+P",
+  hotkey: "Ctrl+Alt+Shift+P",
   theme: "tokyo-night",
   refresh_interval_ms: 1500,
   show_advanced_tab: true,

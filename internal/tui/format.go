@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"portkill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -120,21 +120,35 @@ func FormatUptime(d time.Duration) string {
 	return fmt.Sprintf("%dd", days)
 }
 
-func Truncate(s string, maxLen int) string {
-	if maxLen <= 0 {
+func Truncate(s string, maxWidth int) string {
+	if maxWidth <= 0 {
 		return ""
 	}
-	runes := []rune(strings.TrimSpace(s))
-	if len(runes) <= maxLen {
-		return string(runes)
+	trimmed := strings.TrimSpace(s)
+	if lipgloss.Width(trimmed) <= maxWidth {
+		return trimmed
 	}
-	if maxLen <= 1 {
-		return "…"
+	const ellipsis = "…"
+	ellipsisW := lipgloss.Width(ellipsis)
+	if maxWidth <= ellipsisW {
+		return ellipsis
 	}
-	return string(runes[:maxLen-1]) + "…"
+	limit := maxWidth - ellipsisW
+	var b strings.Builder
+	for _, r := range trimmed {
+		candidate := b.String() + string(r)
+		if lipgloss.Width(candidate) > limit {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String() + ellipsis
 }
 
 func PadRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	t := Truncate(s, width)
 	w := lipgloss.Width(t)
 	if w >= width {

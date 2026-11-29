@@ -2,10 +2,13 @@ package ports
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"testing"
 	"time"
+
+	gonet "github.com/shirou/gopsutil/v4/net"
 )
 
 func TestClassify(t *testing.T) {
@@ -27,11 +30,43 @@ func TestClassify(t *testing.T) {
 			wantCat: CategoryWeb,
 		},
 		{
+			name:    "nextjs next-server process title",
+			port:    3000,
+			proc:    "node",
+			cmd:     "next-server (v14.2.0)",
+			wantTag: "Next.js",
+			wantCat: CategoryWeb,
+		},
+		{
 			name:    "vite from cmdline",
 			port:    5173,
 			proc:    "node",
 			cmd:     "node /srv/node_modules/.bin/vite",
 			wantTag: "Vite",
+			wantCat: CategoryWeb,
+		},
+		{
+			name:    "vite from quoted windows path",
+			port:    5173,
+			proc:    "node.exe",
+			cmd:     `"C:\Program Files\nodejs\node.exe" "C:\My App\node_modules\.bin\vite.cmd" --host`,
+			wantTag: "Vite",
+			wantCat: CategoryWeb,
+		},
+		{
+			name:    "django manage.py from cmdline",
+			port:    8000,
+			proc:    "python3",
+			cmd:     "python3 /srv/app/manage.py runserver 0.0.0.0:8000",
+			wantTag: "Django",
+			wantCat: CategoryWeb,
+		},
+		{
+			name:    "angular scoped package from cmdline",
+			port:    4200,
+			proc:    "node",
+			cmd:     "node /app/node_modules/@angular/cli/bin/ng.js serve",
+			wantTag: "Angular",
 			wantCat: CategoryWeb,
 		},
 		{
@@ -41,6 +76,30 @@ func TestClassify(t *testing.T) {
 			cmd:     "",
 			wantTag: "Postgres",
 			wantCat: CategoryDB,
+		},
+		{
+			name:    "bun binary exact match",
+			port:    4567,
+			proc:    "bun.exe",
+			cmd:     "bun run server.ts",
+			wantTag: "Bun",
+			wantCat: CategoryRuntime,
+		},
+		{
+			name:    "vscode binary exact match",
+			port:    4567,
+			proc:    "Code.exe",
+			cmd:     `"C:\Program Files\Microsoft VS Code\Code.exe"`,
+			wantTag: "VS Code",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "versioned python binary",
+			port:    4567,
+			proc:    "python3.12",
+			cmd:     "python3.12 server.py",
+			wantTag: "Python",
+			wantCat: CategoryRuntime,
 		},
 		{
 			name:     "system process overrides",
@@ -58,6 +117,71 @@ func TestClassify(t *testing.T) {
 			cmd:     "./my-server",
 			wantTag: "HTTP Alt",
 			wantCat: CategoryWeb,
+		},
+		// False-positive regression cases:
+		{
+			name:    "nextcloud must not match next",
+			port:    4567,
+			proc:    "nextcloud.exe",
+			cmd:     `C:\Program Files\Nextcloud\nextcloud.exe --background`,
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "next-gen must not match next",
+			port:    4567,
+			proc:    "node",
+			cmd:     "node /srv/next-gen/server.js --next-page 2",
+			wantTag: "Node.js",
+			wantCat: CategoryRuntime,
+		},
+		{
+			name:    "invite must not match vite",
+			port:    4567,
+			proc:    "invite-service",
+			cmd:     "/opt/invite-service/invite --invite-url https://example.com",
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "codec must not match code",
+			port:    4567,
+			proc:    "codec.exe",
+			cmd:     "codec.exe --encode",
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "barcode must not match code",
+			port:    4567,
+			proc:    "barcode",
+			cmd:     "/usr/bin/barcode --serve",
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "xcode must not match code",
+			port:    4567,
+			proc:    "Xcode",
+			cmd:     "/Applications/Xcode.app/Contents/MacOS/Xcode",
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "bundle must not match bun",
+			port:    4567,
+			proc:    "bundle",
+			cmd:     "bundle exec puma",
+			wantTag: "",
+			wantCat: CategoryOther,
+		},
+		{
+			name:    "ubuntu must not match bun",
+			port:    4567,
+			proc:    "ubuntu-daemon",
+			cmd:     "/usr/bin/ubuntu-daemon --listen",
+			wantTag: "",
+			wantCat: CategoryOther,
 		},
 	}
 
@@ -85,6 +209,202 @@ func TestAssessSafety(t *testing.T) {
 	if sys, reason := AssessSafety(25000, "node.exe", false); sys {
 		t.Fatalf("expected normal dev process not to be system, got reason=%q", reason)
 	}
+}
+
+func TestAssessSafetyCoreProcesses(t *testing.T) {
+	winProcs := []string{
+		"Registry",
+		"MsMpEng.exe",
+		"sihost.exe",
+		"taskhostw.exe",
+		"fontdrvhost.exe",
+		"Memory Compression",
+		"spoolsv.exe",
+		"WUDFHost.exe",
+	}
+	for _, proc := range winProcs {
+		if sys, reason := assessSafetyForOS("windows", 9000, proc, false); !sys || reason == "" {
+			t.Errorf("expected Windows core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
+		}
+	}
+	if sys, _ := assessSafetyForOS("windows", 4, "anything", false); !sys {
+		t.Error("expected Windows PID 4 to be protected")
+	}
+
+	unixProcs := []string{
+		"WindowServer",
+		"loginwindow",
+		"dbus-daemon",
+		"mDNSResponder",
+		"systemd-journald",
+		"systemd-udevd",
+		"kernel_task",
+	}
+	for _, proc := range unixProcs {
+		if sys, reason := assessSafetyForOS("darwin", 9000, proc, false); !sys || reason == "" {
+			t.Errorf("expected Unix/macOS core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
+		}
+	}
+	if sys, _ := assessSafetyForOS("linux", 1, "anything", false); !sys {
+		t.Error("expected Unix PID 1 to be protected")
+	}
+}
+
+func TestDetectAccessDenied(t *testing.T) {
+	tests := []struct {
+		name    string
+		nameErr error
+		cmdErr  error
+		exeErr  error
+		cmdline string
+		exe     string
+		want    bool
+	}{
+		{
+			name:   "cmdline access is denied even when name succeeds",
+			cmdErr: errors.New("Access is denied."),
+			exe:    `C:\Windows\System32\svchost.exe`,
+			want:   true,
+		},
+		{
+			name:    "exe os.ErrPermission even when name succeeds",
+			exeErr:  os.ErrPermission,
+			cmdline: "some-daemon",
+			want:    true,
+		},
+		{
+			name:   "cmdline operation not permitted",
+			cmdErr: errors.New("operation not permitted"),
+			want:   true,
+		},
+		{
+			name:    "normal process with empty cmdline and no errors is not accessDenied",
+			cmdline: "",
+			exe:     "",
+			want:    false,
+		},
+		{
+			name:   "non-permission cmdline error with valid name is not accessDenied",
+			cmdErr: errors.New("not implemented"),
+			want:   false,
+		},
+		{
+			name:    "name and cmdline both fail falls back to accessDenied",
+			nameErr: errors.New("lookup failed"),
+			cmdErr:  errors.New("lookup failed"),
+			want:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectAccessDenied(tc.nameErr, tc.cmdErr, tc.exeErr, tc.cmdline, tc.exe); got != tc.want {
+				t.Fatalf("detectAccessDenied() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeSocketStatusUDP(t *testing.T) {
+	tests := []struct {
+		name      string
+		proto     Protocol
+		rawStatus string
+		raddr     gonet.Addr
+		want      string
+	}{
+		{
+			name:      "udp empty status with empty remote is LISTEN",
+			proto:     ProtoUDP,
+			rawStatus: "",
+			raddr:     gonet.Addr{IP: "", Port: 0},
+			want:      "LISTEN",
+		},
+		{
+			name:      "udp empty status with wildcard IPv4 remote is LISTEN",
+			proto:     ProtoUDP,
+			rawStatus: "",
+			raddr:     gonet.Addr{IP: "0.0.0.0", Port: 0},
+			want:      "LISTEN",
+		},
+		{
+			name:      "udp NONE status with wildcard IPv6 remote is LISTEN",
+			proto:     ProtoUDP,
+			rawStatus: "NONE",
+			raddr:     gonet.Addr{IP: "::", Port: 0},
+			want:      "LISTEN",
+		},
+		{
+			name:      "udp empty status with remote IP and port is CONNECTED",
+			proto:     ProtoUDP,
+			rawStatus: "",
+			raddr:     gonet.Addr{IP: "8.8.8.8", Port: 53},
+			want:      "CONNECTED",
+		},
+		{
+			name:      "udp empty status with remote port only is CONNECTED",
+			proto:     ProtoUDP,
+			rawStatus: "",
+			raddr:     gonet.Addr{IP: "0.0.0.0", Port: 443},
+			want:      "CONNECTED",
+		},
+		{
+			name:      "udp empty status with non-wildcard remote IP is CONNECTED",
+			proto:     ProtoUDP,
+			rawStatus: "",
+			raddr:     gonet.Addr{IP: "10.0.0.1", Port: 0},
+			want:      "CONNECTED",
+		},
+		{
+			name:      "tcp status is preserved",
+			proto:     ProtoTCP,
+			rawStatus: "ESTABLISHED",
+			raddr:     gonet.Addr{IP: "127.0.0.1", Port: 5432},
+			want:      "ESTABLISHED",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeSocketStatus(tc.proto, tc.rawStatus, tc.raddr); got != tc.want {
+				t.Fatalf("normalizeSocketStatus(%s, %q, %+v) = %q, want %q",
+					tc.proto, tc.rawStatus, tc.raddr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectDescendantPIDsRecursiveAndCycleSafe(t *testing.T) {
+	t.Run("recursive subtree count", func(t *testing.T) {
+		tree := map[int32][]int32{
+			100: {200, 201},
+			200: {300, 301},
+			301: {400},
+		}
+		got := collectDescendantPIDs(100, tree)
+		if len(got) != 5 {
+			t.Fatalf("expected 5 descendants, got %d (%v)", len(got), got)
+		}
+	})
+
+	t.Run("cycle protection", func(t *testing.T) {
+		tree := map[int32][]int32{
+			100: {100, 200, 200},
+			200: {300, 100},
+			300: {200, 0, -5},
+		}
+		got := collectDescendantPIDs(100, tree)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 unique descendants despite cycles, got %d (%v)", len(got), got)
+		}
+	})
+
+	t.Run("no children", func(t *testing.T) {
+		got := collectDescendantPIDs(999, map[int32][]int32{})
+		if len(got) != 0 {
+			t.Fatalf("expected 0 descendants, got %d (%v)", len(got), got)
+		}
+	})
 }
 
 func TestPortEntryMatchesQuery(t *testing.T) {
@@ -118,10 +438,18 @@ func TestGopsutilScannerDetectsLocalListener(t *testing.T) {
 	targetPort := uint32(tcpAddr.Port)
 	selfPID := int32(os.Getpid())
 
-	scanner := NewScanner()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	rawConns, rawErr := gonet.ConnectionsWithContext(ctx, "inet")
+	if rawErr != nil {
+		t.Fatalf("gopsutil ConnectionsWithContext failed: %v", rawErr)
+	}
+	if len(rawConns) == 0 {
+		t.Skip("skipping: gopsutil returned 0 network connections despite active local listener (restricted Windows sandbox)")
+	}
+
+	scanner := NewScanner()
 	entries, err := scanner.Scan(ctx, ScanOptions{IncludeAll: false})
 	if err != nil {
 		t.Fatalf("Scan failed: %v", err)

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
-	"portkill/internal/config"
-	"portkill/internal/ports"
-	"portkill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
 )
 
 type mockScanner struct {
@@ -25,8 +27,13 @@ func (m *mockScanner) Scan(_ context.Context, opts ports.ScanOptions) ([]ports.P
 	if m.err != nil {
 		return nil, m.err
 	}
-	out := make([]ports.PortEntry, len(m.entries))
-	copy(out, m.entries)
+	out := make([]ports.PortEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		if !opts.IncludeAll && !e.IsListening() {
+			continue
+		}
+		out = append(out, e)
+	}
 	return out, nil
 }
 
@@ -123,8 +130,8 @@ func TestListPorts_DevTabFiltersSystemAndNonListening(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPorts(dev) unexpected error: %v", err)
 	}
-	if scanner.lastOpts.IncludeAll {
-		t.Fatalf("expected IncludeAll=false for dev tab")
+	if !scanner.lastOpts.IncludeAll {
+		t.Fatalf("expected IncludeAll=true for dev tab to keep counts and safety cache consistent")
 	}
 	if resp.DevCount != 2 {
 		t.Fatalf("expected DevCount=2, got %d", resp.DevCount)
@@ -183,6 +190,45 @@ func TestListPorts_AdvancedTabIncludesSystemReadOnly(t *testing.T) {
 	}
 	if !foundSystem {
 		t.Fatalf("expected system entry PID 880 in advanced tab")
+	}
+}
+
+func TestListPorts_CountsConsistentAcrossDevAndAdvancedTabs(t *testing.T) {
+	scanner := &mockScanner{entries: sampleEntries()}
+	b := New(scanner, &mockKiller{}, config.Default(), HostHooks{})
+
+	devResp, err := b.ListPorts("dev")
+	if err != nil {
+		t.Fatalf("ListPorts(dev) unexpected error: %v", err)
+	}
+	advResp, err := b.ListPorts("advanced")
+	if err != nil {
+		t.Fatalf("ListPorts(advanced) unexpected error: %v", err)
+	}
+
+	if devResp.DevCount != advResp.DevCount || devResp.DevCount != 2 {
+		t.Fatalf("expected identical DevCount=2 across tabs, got dev=%d advanced=%d", devResp.DevCount, advResp.DevCount)
+	}
+	if devResp.TotalCount != advResp.TotalCount || devResp.TotalCount != 4 {
+		t.Fatalf("expected identical TotalCount=4 across tabs, got dev=%d advanced=%d", devResp.TotalCount, advResp.TotalCount)
+	}
+	if len(devResp.Items) != 2 {
+		t.Fatalf("expected 2 items on dev tab, got %d", len(devResp.Items))
+	}
+	if len(advResp.Items) != 4 {
+		t.Fatalf("expected 4 items on advanced tab, got %d", len(advResp.Items))
+	}
+
+	// Re-run dev tab and verify lastEntries still caches all PIDs including system and non-listening sockets.
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("second ListPorts(dev) unexpected error: %v", err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, pid := range []int32{1001, 1002, 1003, 880} {
+		if _, ok := b.lastEntries[pid]; !ok {
+			t.Fatalf("expected PID %d to be present in lastEntries cache after dev tab scan", pid)
+		}
 	}
 }
 
@@ -301,6 +347,159 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 	}
 }
 
+func coreSystemProcessName() string {
+	if runtime.GOOS == "windows" {
+		return "svchost.exe"
+	}
+	return "systemd"
+}
+
+func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
+	killer := &mockKiller{}
+	b := New(&mockScanner{}, killer, config.Default(), HostHooks{})
+
+	// 1. Uncached core OS process must be blocked via live inspection + AssessSafety.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: coreSystemProcessName()}, nil
+	}
+	sysResp, err := b.KillPort(4242, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached system) unexpected error: %v", err)
+	}
+	if sysResp.Success || sysResp.Error != protectedProcessError {
+		t.Fatalf("expected uncached system process blocked with %q, got %+v", protectedProcessError, sysResp)
+	}
+
+	// 2. Uncached process returning access denied (via error) must be blocked.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{}, os.ErrPermission
+	}
+	deniedResp, err := b.KillPort(4243, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached access denied) unexpected error: %v", err)
+	}
+	if deniedResp.Success || deniedResp.Error != protectedProcessError {
+		t.Fatalf("expected uncached access-denied process blocked with %q, got %+v", protectedProcessError, deniedResp)
+	}
+
+	// 3. Uncached process returning accessDenied flag must also be blocked.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "protected-svc.exe", accessDenied: true}, nil
+	}
+	flagDeniedResp, err := b.KillPort(4244, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached accessDenied flag) unexpected error: %v", err)
+	}
+	if flagDeniedResp.Success || flagDeniedResp.Error != protectedProcessError {
+		t.Fatalf("expected uncached accessDenied-flagged process blocked with %q, got %+v", protectedProcessError, flagDeniedResp)
+	}
+
+	// 4. Uncached non-running process must not invoke killer.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{notFound: true}, nil
+	}
+	missingResp, err := b.KillPort(4245, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached notFound) unexpected error: %v", err)
+	}
+	if missingResp.Success || missingResp.Error == "" {
+		t.Fatalf("expected uncached missing process to fail cleanly, got %+v", missingResp)
+	}
+
+	if len(killer.calls) != 0 {
+		t.Fatalf("killer.Kill must not be called for blocked/missing uncached PIDs, got %+v", killer.calls)
+	}
+
+	// 5. Uncached normal accessible user process should succeed.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "node.exe", createTime: 1700000000000}, nil
+	}
+	okResp, err := b.KillPort(4246, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached normal) unexpected error: %v", err)
+	}
+	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != 4246 {
+		t.Fatalf("expected uncached normal process to be killed, resp=%+v calls=%+v", okResp, killer.calls)
+	}
+}
+
+func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         2001,
+			ProcessName: "node.exe",
+			CreateTime:  1700000000000,
+			Category:    ports.CategoryRuntime,
+			IsSystem:    false,
+		},
+	}
+
+	scanner := &mockScanner{entries: entries}
+	killer := &mockKiller{}
+	b := New(scanner, killer, config.Default(), HostHooks{})
+
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// Live process has a different CreateTime -> PID was reused -> must block.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{
+			name:       "python.exe",
+			createTime: 1700000099999,
+		}, nil
+	}
+
+	reusedResp, err := b.KillPort(2001, false)
+	if err != nil {
+		t.Fatalf("KillPort(reused PID) unexpected error: %v", err)
+	}
+	if reusedResp.Success {
+		t.Fatalf("KillPort must fail when CreateTime mismatches (PID reused)")
+	}
+	if !strings.Contains(strings.ToLower(reusedResp.Error), "reused") {
+		t.Fatalf("expected PID reuse error message, got %q", reusedResp.Error)
+	}
+	if len(killer.calls) != 0 {
+		t.Fatalf("killer.Kill must not be called on PID reuse, got %+v", killer.calls)
+	}
+
+	// Live process fails inspection with access denied (e.g. reused by elevated service) -> must block.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{}, os.ErrPermission
+	}
+	deniedResp, err := b.KillPort(2001, false)
+	if err != nil {
+		t.Fatalf("KillPort(reused elevated PID) unexpected error: %v", err)
+	}
+	if deniedResp.Success || deniedResp.Error != protectedProcessError {
+		t.Fatalf("expected protected error on inaccessible live process, got %+v", deniedResp)
+	}
+	if len(killer.calls) != 0 {
+		t.Fatalf("killer.Kill must not be called when live inspection is access denied, got %+v", killer.calls)
+	}
+
+	// Live process has matching CreateTime -> kill proceeds normally.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{
+			name:       "node.exe",
+			createTime: 1700000000000,
+		}, nil
+	}
+	okResp, err := b.KillPort(2001, false)
+	if err != nil {
+		t.Fatalf("KillPort(matching CreateTime) unexpected error: %v", err)
+	}
+	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != 2001 {
+		t.Fatalf("expected KillPort to succeed when CreateTime matches, resp=%+v calls=%+v", okResp, killer.calls)
+	}
+}
+
 func TestSettings_GetAndSaveValidationAndHooks(t *testing.T) {
 	var savedCfg config.Config
 	var savedCalls int
@@ -332,7 +531,8 @@ func TestSettings_GetAndSaveValidationAndHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSettings failed: %v", err)
 	}
-	if initial.Hotkey != "Ctrl+Shift+P" || !initial.ShowAdvancedTab || initial.Theme != "tokyo-night" {
+	wantDefaultHotkey := config.Default().Hotkey
+	if initial.Hotkey != wantDefaultHotkey || !initial.ShowAdvancedTab || initial.Theme != "tokyo-night" {
 		t.Fatalf("unexpected initial settings: %+v", initial)
 	}
 
@@ -431,7 +631,7 @@ func TestConfigLoad_PreservesNoneAndDefaultsMissingFields(t *testing.T) {
 		t.Fatalf("write legacy config: %v", err)
 	}
 	loaded := config.Load()
-	if loaded.Hotkey != "Ctrl+Shift+P" || !loaded.ShowAdvancedTab || loaded.Theme != "catppuccin" {
+	if loaded.Hotkey != config.Default().Hotkey || !loaded.ShowAdvancedTab || loaded.Theme != "catppuccin" {
 		t.Fatalf("unexpected legacy load result: %+v", loaded)
 	}
 

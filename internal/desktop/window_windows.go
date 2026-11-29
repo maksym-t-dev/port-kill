@@ -12,14 +12,17 @@ import (
 	"time"
 	"unsafe"
 
-	"portkill/frontend"
-	"portkill/internal/bridge"
+	"github.com/maksym-t-dev/port-kill/frontend"
+	"github.com/maksym-t-dev/port-kill/internal/bridge"
 
 	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 )
 
 const (
+	popoverWindowClass = "webview"
+	popoverWindowTitle = "PortKill"
+
 	popoverBaseWidth  = 440
 	popoverBaseHeight = 580
 	popoverMarginPx   = 12
@@ -44,16 +47,20 @@ const (
 
 	hwndTopmost = ^uintptr(0) // (HWND)-1
 
-	wmDestroy  uintptr = 0x0002
-	wmActivate uintptr = 0x0006
-	wmClose    uintptr = 0x0010
-	wmHotkey   uintptr = 0x0312
+	wmDestroy     uintptr = 0x0002
+	wmActivate    uintptr = 0x0006
+	wmClose       uintptr = 0x0010
+	wmHotkey      uintptr = 0x0312
+	wmApp         uintptr = 0x8000
+	wmShowPopover uintptr = wmApp + 1
 
 	waInactive uint16 = 0
 
-	spiGetWorkArea uintptr = 0x0030
-	smCxScreen     uintptr = 0
-	smCyScreen     uintptr = 1
+	spiGetWorkArea          uintptr = 0x0030
+	smCxScreen              uintptr = 0
+	smCyScreen              uintptr = 1
+	monitorDefaultToNearest uintptr = 2
+	mdtEffectiveDPI         uintptr = 0
 
 	dwmwaUseImmersiveDarkMode   uintptr = 20
 	dwmwaWindowCornerPreference uintptr = 33
@@ -68,31 +75,52 @@ const (
 var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
 	dwmapi = windows.NewLazySystemDLL("dwmapi.dll")
+	shcore = windows.NewLazySystemDLL("shcore.dll")
 
-	procShowWindow                  = user32.NewProc("ShowWindow")
-	procSetWindowPos                = user32.NewProc("SetWindowPos")
-	procSetForegroundWindow         = user32.NewProc("SetForegroundWindow")
-	procSetFocus                    = user32.NewProc("SetFocus")
-	procDestroyWindow               = user32.NewProc("DestroyWindow")
-	procDefWindowProcW              = user32.NewProc("DefWindowProcW")
-	procCallWindowProcW             = user32.NewProc("CallWindowProcW")
-	procSetWindowLongPtrW           = user32.NewProc("SetWindowLongPtrW")
-	procSetWindowLongW              = user32.NewProc("SetWindowLongW")
-	procGetDpiForWindow             = user32.NewProc("GetDpiForWindow")
-	procSystemParametersInfoW       = user32.NewProc("SystemParametersInfoW")
-	procGetSystemMetrics            = user32.NewProc("GetSystemMetrics")
-	procSetWindowsHookExW           = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx         = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx              = user32.NewProc("CallNextHookEx")
-	procSetProcessDpiAwarenessCtx   = user32.NewProc("SetProcessDpiAwarenessContext")
-	procDwmSetWindowAttribute       = dwmapi.NewProc("DwmSetWindowAttribute")
+	procShowWindow                = user32.NewProc("ShowWindow")
+	procSetWindowPos              = user32.NewProc("SetWindowPos")
+	procSetForegroundWindow       = user32.NewProc("SetForegroundWindow")
+	procSetFocus                  = user32.NewProc("SetFocus")
+	procDestroyWindow             = user32.NewProc("DestroyWindow")
+	procDefWindowProcW            = user32.NewProc("DefWindowProcW")
+	procCallWindowProcW           = user32.NewProc("CallWindowProcW")
+	procSetWindowLongPtrW         = user32.NewProc("SetWindowLongPtrW")
+	procSetWindowLongW            = user32.NewProc("SetWindowLongW")
+	procGetDpiForWindow           = user32.NewProc("GetDpiForWindow")
+	procSystemParametersInfoW     = user32.NewProc("SystemParametersInfoW")
+	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
+	procGetCursorPos              = user32.NewProc("GetCursorPos")
+	procMonitorFromPoint          = user32.NewProc("MonitorFromPoint")
+	procGetMonitorInfoW           = user32.NewProc("GetMonitorInfoW")
+	procFindWindowW               = user32.NewProc("FindWindowW")
+	procPostMessageW              = user32.NewProc("PostMessageW")
+	procGetWindowThreadProcessId  = user32.NewProc("GetWindowThreadProcessId")
+	procAllowSetForegroundWindow  = user32.NewProc("AllowSetForegroundWindow")
+	procSetWindowsHookExW         = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx       = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx            = user32.NewProc("CallNextHookEx")
+	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+	procDwmSetWindowAttribute     = dwmapi.NewProc("DwmSetWindowAttribute")
+	procGetDpiForMonitor          = shcore.NewProc("GetDpiForMonitor")
 )
+
+type point struct {
+	X int32
+	Y int32
+}
 
 type rect struct {
 	Left   int32
 	Top    int32
 	Right  int32
 	Bottom int32
+}
+
+type monitorInfo struct {
+	CbSize    uint32
+	RcMonitor rect
+	RcWork    rect
+	DwFlags   uint32
 }
 
 type createStructW struct {
@@ -132,7 +160,12 @@ type Popover struct {
 	hwnd        windows.HWND
 	uiThreadID  uint32
 	origWndProc uintptr
+
 	closed      atomic.Bool
+	closedOnce  sync.Once
+	closedCh    chan struct{}
+	destroyOnce sync.Once
+	dispatchFn  func(func()) // optional test seam; defaults to p.w.Dispatch
 
 	mu                    sync.Mutex
 	visible               bool
@@ -182,7 +215,7 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 		AutoFocus: true,
 		Debug:     false,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "PortKill",
+			Title:  popoverWindowTitle,
 			Width:  popoverBaseWidth,
 			Height: popoverBaseHeight,
 		},
@@ -214,12 +247,14 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 		w:          w,
 		hwnd:       hwnd,
 		uiThreadID: uiThreadID,
+		closedCh:   make(chan struct{}),
 	}
 
 	registerPopover(hwnd, p)
 	p.origWndProc = setWindowLongPtrW(hwnd, gwlpWndProc, getSubclassCallback())
 
 	if err := bindBridge(w, b); err != nil {
+		p.markClosed()
 		unregisterPopover(hwnd)
 		if p.origWndProc != 0 {
 			setWindowLongPtrW(hwnd, gwlpWndProc, p.origWndProc)
@@ -254,7 +289,21 @@ func bindBridge(w webview2.WebView, b *bridge.Bridge) error {
 
 // Run starts the WebView2 Win32 message loop on the current thread and blocks until Quit.
 func (p *Popover) Run() {
+	defer p.Destroy()
 	p.w.Run()
+}
+
+// Destroy releases the underlying WebView2 host window. Safe to call multiple times.
+func (p *Popover) Destroy() {
+	if p == nil {
+		return
+	}
+	p.markClosed()
+	p.destroyOnce.Do(func() {
+		if p.w != nil {
+			p.w.Destroy()
+		}
+	})
 }
 
 // Show displays and focuses the popover positioned above the system tray.
@@ -304,7 +353,7 @@ func (p *Popover) ApplyHotkey(hotkey string) error {
 	if err != nil {
 		return err
 	}
-	if p.closed.Load() {
+	if p == nil || p.closed.Load() {
 		return errors.New("popover window is closed")
 	}
 
@@ -312,16 +361,38 @@ func (p *Popover) ApplyHotkey(hotkey string) error {
 		return p.applyHotkeyOnUIThread(spec, enabled)
 	}
 
+	dispatch := p.dispatchFn
+	if dispatch == nil {
+		if p.w == nil {
+			return errors.New("popover window is closed")
+		}
+		dispatch = p.w.Dispatch
+	}
+
 	done := make(chan error, 1)
-	p.w.Dispatch(func() {
+	dispatch(func() {
+		if p.closed.Load() {
+			done <- errors.New("popover window is closed")
+			return
+		}
 		done <- p.applyHotkeyOnUIThread(spec, enabled)
 	})
-	return <-done
+
+	if p.closedCh == nil {
+		return <-done
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-p.closedCh:
+		return errors.New("popover window is closed")
+	}
 }
 
 // Quit unregisters any active hotkey and destroys the popover window to exit Run.
 func (p *Popover) Quit() {
-	if p.closed.Swap(true) {
+	if p == nil || p.markClosed() {
 		return
 	}
 	p.runOnUIForce(func() {
@@ -334,12 +405,26 @@ func (p *Popover) Quit() {
 		if hadHotkey {
 			_ = UnregisterWindowHotkey(p.hwnd, popoverHotkeyID)
 		}
-		_, _, _ = procDestroyWindow.Call(uintptr(p.hwnd))
+		p.destroyOnce.Do(func() {
+			if p.w != nil {
+				p.w.Destroy()
+			}
+		})
 	})
 }
 
+func (p *Popover) markClosed() bool {
+	already := p.closed.Swap(true)
+	p.closedOnce.Do(func() {
+		if p.closedCh != nil {
+			close(p.closedCh)
+		}
+	})
+	return already
+}
+
 func (p *Popover) runOnUI(fn func()) {
-	if p.closed.Load() {
+	if p == nil || p.closed.Load() {
 		return
 	}
 	p.runOnUIForce(fn)
@@ -350,7 +435,13 @@ func (p *Popover) runOnUIForce(fn func()) {
 		fn()
 		return
 	}
-	p.w.Dispatch(fn)
+	if p.dispatchFn != nil {
+		p.dispatchFn(fn)
+		return
+	}
+	if p.w != nil {
+		p.w.Dispatch(fn)
+	}
 }
 
 func (p *Popover) showOnUIThread() {
@@ -435,47 +526,16 @@ func (p *Popover) applyHotkeyOnUIThread(spec HotkeySpec, enabled bool) error {
 }
 
 // PositionNearTray sizes hwnd to DPI-scaled 440x580 and places it in the bottom-right
-// corner of the primary work area with a 12px margin above the taskbar.
+// corner of the work area on the monitor containing the cursor/tray (falling back to
+// SPI_GETWORKAREA), with a 12px margin above the taskbar.
 func PositionNearTray(hwnd windows.HWND) {
 	if hwnd == 0 {
 		return
 	}
 
-	dpi := getDpiForWindow(hwnd)
-	width := int32(popoverBaseWidth * int(dpi) / 96)
-	height := int32(popoverBaseHeight * int(dpi) / 96)
-	margin := int32(popoverMarginPx * int(dpi) / 96)
-
-	var work rect
-	r1, _, _ := procSystemParametersInfoW.Call(
-		spiGetWorkArea,
-		0,
-		uintptr(unsafe.Pointer(&work)),
-		0,
-	)
-	if r1 == 0 {
-		cx, _, _ := procGetSystemMetrics.Call(smCxScreen)
-		cy, _, _ := procGetSystemMetrics.Call(smCyScreen)
-		work = rect{Left: 0, Top: 0, Right: int32(cx), Bottom: int32(cy)}
-	}
-
-	maxW := (work.Right - work.Left) - 2*margin
-	maxH := (work.Bottom - work.Top) - 2*margin
-	if maxW > 0 && width > maxW {
-		width = maxW
-	}
-	if maxH > 0 && height > maxH {
-		height = maxH
-	}
-
-	x := work.Right - width - margin
-	y := work.Bottom - height - margin
-	if x < work.Left+margin {
-		x = work.Left + margin
-	}
-	if y < work.Top+margin {
-		y = work.Top + margin
-	}
+	work, hMon := getWorkAreaForCursor()
+	dpi := getDpiForMonitorOrWindow(hMon, hwnd)
+	x, y, width, height := computePopoverBounds(work, dpi)
 
 	_, _, _ = procSetWindowPos.Call(
 		uintptr(hwnd),
@@ -486,6 +546,96 @@ func PositionNearTray(hwnd windows.HWND) {
 		uintptr(height),
 		swpNoActivate|swpFrameChanged,
 	)
+}
+
+func getWorkAreaForCursor() (rect, uintptr) {
+	if procGetCursorPos.Find() == nil && procGetMonitorInfoW.Find() == nil {
+		var pt point
+		if r1, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r1 != 0 {
+			if hMon := monitorFromPoint(pt, monitorDefaultToNearest); hMon != 0 {
+				var mi monitorInfo
+				mi.CbSize = uint32(unsafe.Sizeof(mi))
+				if ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+					if mi.RcWork.Right > mi.RcWork.Left && mi.RcWork.Bottom > mi.RcWork.Top {
+						return mi.RcWork, hMon
+					}
+				}
+			}
+		}
+	}
+
+	var work rect
+	r1, _, _ := procSystemParametersInfoW.Call(
+		spiGetWorkArea,
+		0,
+		uintptr(unsafe.Pointer(&work)),
+		0,
+	)
+	if r1 != 0 && work.Right > work.Left && work.Bottom > work.Top {
+		return work, 0
+	}
+
+	cx, _, _ := procGetSystemMetrics.Call(smCxScreen)
+	cy, _, _ := procGetSystemMetrics.Call(smCyScreen)
+	return rect{Left: 0, Top: 0, Right: int32(cx), Bottom: int32(cy)}, 0
+}
+
+func monitorFromPoint(pt point, flags uintptr) uintptr {
+	if procMonitorFromPoint.Find() != nil {
+		return 0
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		// On 64-bit Windows, POINT (8 bytes) is passed by value in a single register.
+		packed := uint64(uint32(pt.X)) | (uint64(uint32(pt.Y)) << 32)
+		hMon, _, _ := procMonitorFromPoint.Call(uintptr(packed), flags)
+		return hMon
+	}
+	hMon, _, _ := procMonitorFromPoint.Call(uintptr(uint32(pt.X)), uintptr(uint32(pt.Y)), flags)
+	return hMon
+}
+
+func computePopoverBounds(work rect, dpi uint32) (x, y, width, height int32) {
+	if dpi == 0 {
+		dpi = 96
+	}
+	width = int32(popoverBaseWidth * int(dpi) / 96)
+	height = int32(popoverBaseHeight * int(dpi) / 96)
+	margin := int32(popoverMarginPx * int(dpi) / 96)
+
+	maxW := (work.Right - work.Left) - 2*margin
+	maxH := (work.Bottom - work.Top) - 2*margin
+	if maxW > 0 && width > maxW {
+		width = maxW
+	}
+	if maxH > 0 && height > maxH {
+		height = maxH
+	}
+
+	x = work.Right - width - margin
+	y = work.Bottom - height - margin
+	if x < work.Left+margin {
+		x = work.Left + margin
+	}
+	if y < work.Top+margin {
+		y = work.Top + margin
+	}
+	return x, y, width, height
+}
+
+func getDpiForMonitorOrWindow(hMon uintptr, hwnd windows.HWND) uint32 {
+	if hMon != 0 && procGetDpiForMonitor.Find() == nil {
+		var dpiX, dpiY uint32
+		hr, _, _ := procGetDpiForMonitor.Call(
+			hMon,
+			mdtEffectiveDPI,
+			uintptr(unsafe.Pointer(&dpiX)),
+			uintptr(unsafe.Pointer(&dpiY)),
+		)
+		if hr == 0 && dpiX != 0 {
+			return dpiX
+		}
+	}
+	return getDpiForWindow(hwnd)
 }
 
 func getDpiForWindow(hwnd windows.HWND) uint32 {
@@ -571,7 +721,7 @@ func cbtHookProc(nCode, wParam, lParam uintptr) uintptr {
 					(*byte)(unsafe.Pointer(&classBuf[0])),
 					unsafe.Sizeof(classBuf),
 					nil,
-				); err == nil && windows.UTF16ToString(classBuf[:]) == "webview" {
+				); err == nil && windows.UTF16ToString(classBuf[:]) == popoverWindowClass {
 					cs.style = wsPopup | wsClipChildren
 					cs.dwExStyle = wsExToolWindow | wsExTopmost
 					cs.x = -32000
@@ -601,7 +751,15 @@ func subclassWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 
 	switch msg {
 	case wmClose:
-		p.hideOnUIThread()
+		if !p.closed.Load() {
+			p.hideOnUIThread()
+			return 0
+		}
+
+	case wmShowPopover:
+		if !p.closed.Load() {
+			p.showOnUIThread()
+		}
 		return 0
 
 	case wmActivate:
@@ -617,7 +775,7 @@ func subclassWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 
 	case wmDestroy:
-		p.closed.Store(true)
+		p.markClosed()
 		p.mu.Lock()
 		hadHotkey := p.hasHotkey
 		p.hasHotkey = false

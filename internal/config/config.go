@@ -28,7 +28,7 @@ func Default() Config {
 		FavoritePorts:     []uint32{3000, 3001, 4200, 5173, 8000, 8080, 5432, 6379},
 		ConfirmOnSystem:   true,
 		ConfirmOnBatch:    true,
-		Hotkey:            "Ctrl+Shift+P",
+		Hotkey:            "Ctrl+Alt+Shift+P",
 		ShowAdvancedTab:   true,
 	}
 }

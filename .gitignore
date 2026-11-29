@@ -11,9 +11,10 @@
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
 
-# Node dependencies & frontend builds (if applicable)
+# Node dependencies & frontend builds
 node_modules/
-dist/
+frontend/dist/*
+!frontend/dist/.gitkeep
 build/
 
 # OS and IDE files

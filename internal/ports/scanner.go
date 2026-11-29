@@ -2,7 +2,9 @@ package ports
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -81,7 +83,9 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 			continue
 		}
 
-		if !opts.IncludeAll && !(c.Status == "LISTEN" || proto == ProtoUDP) {
+		status := normalizeSocketStatus(proto, c.Status, c.Raddr)
+
+		if !opts.IncludeAll && status != "LISTEN" {
 			continue
 		}
 
@@ -90,7 +94,7 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 			remote = fmt.Sprintf("%s:%d", c.Raddr.IP, c.Raddr.Port)
 		}
 
-		dedupeKey := fmt.Sprintf("%s|%s|%d|%d|%s|%s", proto, c.Laddr.IP, c.Laddr.Port, c.Pid, c.Status, remote)
+		dedupeKey := fmt.Sprintf("%s|%s|%d|%d|%s|%s", proto, c.Laddr.IP, c.Laddr.Port, c.Pid, status, remote)
 		if _, dup := seenSockets[dedupeKey]; dup {
 			continue
 		}
@@ -108,11 +112,6 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 		family := "IPv4"
 		if strings.Contains(c.Laddr.IP, ":") {
 			family = "IPv6"
-		}
-
-		status := c.Status
-		if status == "" && proto == ProtoUDP {
-			status = "LISTEN"
 		}
 
 		entries = append(entries, PortEntry{
@@ -195,7 +194,7 @@ func (s *GopsutilScanner) inspectProcess(
 	}
 
 	meta := procMeta{
-		childPIDs: childrenByPPID[pid],
+		childPIDs: collectDescendantPIDs(pid, childrenByPPID),
 	}
 
 	name, nameErr := p.NameWithContext(ctx)
@@ -207,13 +206,13 @@ func (s *GopsutilScanner) inspectProcess(
 	}
 	meta.name = name
 
-	if cmd, err := p.CmdlineWithContext(ctx); err == nil {
+	cmd, cmdErr := p.CmdlineWithContext(ctx)
+	if cmdErr == nil {
 		meta.cmdline = strings.TrimSpace(cmd)
-	} else if nameErr != nil {
-		meta.accessDenied = true
 	}
 
-	if exe, err := p.ExeWithContext(ctx); err == nil {
+	exe, exeErr := p.ExeWithContext(ctx)
+	if exeErr == nil {
 		meta.exe = exe
 	}
 	if cwd, err := p.CwdWithContext(ctx); err == nil {
@@ -240,12 +239,66 @@ func (s *GopsutilScanner) inspectProcess(
 		meta.parentName = namesByPID[ppid]
 	}
 
-	// On Windows, PID 4 and privileged services often return name="System" or err on Exe/Cmdline.
-	if meta.cmdline == "" && meta.exe == "" && nameErr != nil {
-		meta.accessDenied = true
-	}
+	meta.accessDenied = detectAccessDenied(nameErr, cmdErr, exeErr, meta.cmdline, meta.exe)
 
 	return meta
+}
+
+func normalizeSocketStatus(proto Protocol, rawStatus string, raddr gonet.Addr) string {
+	status := rawStatus
+	if proto == ProtoUDP && (status == "" || status == "NONE") {
+		if raddr.Port == 0 && (raddr.IP == "" || raddr.IP == "0.0.0.0" || raddr.IP == "::") {
+			return "LISTEN"
+		}
+		return "CONNECTED"
+	}
+	return status
+}
+
+func collectDescendantPIDs(rootPID int32, childrenByPPID map[int32][]int32) []int32 {
+	if rootPID <= 0 {
+		return nil
+	}
+	visited := map[int32]bool{rootPID: true}
+	var descendants []int32
+
+	var walk func(pid int32)
+	walk = func(pid int32) {
+		for _, child := range childrenByPPID[pid] {
+			if child <= 0 || visited[child] {
+				continue
+			}
+			visited[child] = true
+			descendants = append(descendants, child)
+			walk(child)
+		}
+	}
+
+	walk(rootPID)
+	return descendants
+}
+
+func detectAccessDenied(nameErr, cmdErr, exeErr error, cmdline, exe string) bool {
+	if isAccessDeniedErr(nameErr) || isAccessDeniedErr(cmdErr) || isAccessDeniedErr(exeErr) {
+		return true
+	}
+	if nameErr != nil && (cmdErr != nil || (cmdline == "" && exe == "")) {
+		return true
+	}
+	return false
+}
+
+func isAccessDeniedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "operation not permitted")
 }
 
 func buildProcessTreeSnapshot(ctx context.Context) (map[int32][]int32, map[int32]string) {

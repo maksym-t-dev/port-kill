@@ -1,6 +1,68 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { PortItem } from "../types";
 import { CheckIcon, CopyIcon, LockIcon } from "./Icons";
+
+const CONFIRM_RESET_MS = 3000;
+
+const IDE_PROCESS_NAMES = new Set([
+  "code",
+  "code-insiders",
+  "code - insiders",
+  "vscodium",
+  "codium",
+  "cursor",
+  "windsurf",
+  "antigravity",
+  "zed",
+  "devenv",
+  "idea",
+  "idea64",
+  "goland",
+  "goland64",
+  "webstorm",
+  "webstorm64",
+  "pycharm",
+  "pycharm64",
+  "clion",
+  "clion64",
+  "rider",
+  "rider64",
+  "phpstorm",
+  "phpstorm64",
+  "rubymine",
+  "rubymine64",
+  "datagrip",
+  "datagrip64",
+  "fleet",
+  "studio",
+  "studio64",
+]);
+
+const IDE_TAGS = new Set([
+  "vs code",
+  "vscode",
+  "cursor",
+  "windsurf",
+  "jetbrains",
+]);
+
+function isSensitiveProcess(item: PortItem): boolean {
+  if (item.category === "db" || item.category === "container") {
+    return true;
+  }
+
+  const tag = (item.tag ?? "").trim().toLowerCase();
+  if (IDE_TAGS.has(tag) || tag.includes("jetbrains")) {
+    return true;
+  }
+
+  const procBase = item.process_name.trim().toLowerCase().replace(/\.exe$/, "");
+  if (IDE_PROCESS_NAMES.has(procBase) || procBase.includes("jetbrains")) {
+    return true;
+  }
+
+  return false;
+}
 
 interface PortRowProps {
   item: PortItem;
@@ -18,7 +80,51 @@ export const PortRow: React.FC<PortRowProps> = ({
   onKill,
 }) => {
   const [copiedPid, setCopiedPid] = useState(false);
+  const [armedAction, setArmedAction] = useState<"kill" | "tree" | null>(null);
+  const armTimerRef = useRef<number | null>(null);
   const isProtected = item.read_only || item.is_system;
+  const requiresConfirm = !isProtected && isSensitiveProcess(item);
+
+  const clearArm = useCallback(() => {
+    if (armTimerRef.current !== null) {
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+    }
+    setArmedAction(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (armTimerRef.current !== null) {
+        window.clearTimeout(armTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isKilling) {
+      clearArm();
+    }
+  }, [isKilling, clearArm]);
+
+  const handleActionClick = (e: React.MouseEvent, tree: boolean) => {
+    e.stopPropagation();
+    const action: "kill" | "tree" = tree ? "tree" : "kill";
+    if (requiresConfirm && armedAction !== action) {
+      if (armTimerRef.current !== null) {
+        window.clearTimeout(armTimerRef.current);
+      }
+      setArmedAction(action);
+      armTimerRef.current = window.setTimeout(() => {
+        armTimerRef.current = null;
+        setArmedAction(null);
+      }, CONFIRM_RESET_MS);
+      return;
+    }
+
+    clearArm();
+    onKill(item, tree);
+  };
 
   const handleCopyPid = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -122,31 +228,39 @@ export const PortRow: React.FC<PortRowProps> = ({
             <>
               <button
                 type="button"
-                className="pk-btn-tree"
+                className={`pk-btn-tree ${armedAction === "tree" ? "is-armed" : ""}`}
                 disabled={isKilling}
                 title={
-                  item.children_count > 0
-                    ? `Kill process tree (${item.children_count + 1} processes)`
-                    : "Kill process tree"
+                  armedAction === "tree"
+                    ? "Click again to confirm terminating process tree"
+                    : requiresConfirm
+                      ? item.children_count > 0
+                        ? `Click twice to kill sensitive process tree (${item.children_count + 1} processes)`
+                        : "Click twice to kill sensitive process tree"
+                      : item.children_count > 0
+                        ? `Kill process tree (${item.children_count + 1} processes)`
+                        : "Kill process tree"
                 }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onKill(item, true);
-                }}
+                onClick={(e) => handleActionClick(e, true)}
               >
-                Tree{item.children_count > 0 ? `·${item.children_count}` : ""}
+                {armedAction === "tree"
+                  ? "Confirm?"
+                  : `Tree${item.children_count > 0 ? `·${item.children_count}` : ""}`}
               </button>
               <button
                 type="button"
-                className="pk-btn-kill"
+                className={`pk-btn-kill ${armedAction === "kill" ? "is-armed" : ""}`}
                 disabled={isKilling}
-                title={`Terminate ${item.process_name} (PID ${item.pid})`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onKill(item, false);
-                }}
+                title={
+                  armedAction === "kill"
+                    ? `Click again to confirm terminating ${item.process_name} (PID ${item.pid})`
+                    : requiresConfirm
+                      ? `Click twice to terminate sensitive process ${item.process_name} (PID ${item.pid})`
+                      : `Terminate ${item.process_name} (PID ${item.pid})`
+                }
+                onClick={(e) => handleActionClick(e, false)}
               >
-                {isKilling ? "…" : "Kill"}
+                {isKilling ? "…" : armedAction === "kill" ? "Confirm?" : "Kill"}
               </button>
             </>
           )}

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   getSettings,
   hideWindow,
+  isWebViewBridge,
   killPort,
   listPorts,
   openTUI,
@@ -22,7 +23,7 @@ import type {
 } from "./types";
 
 const DEFAULT_SETTINGS: SettingsDTO = {
-  hotkey: "Ctrl+Shift+P",
+  hotkey: "Ctrl+Alt+Shift+P",
   theme: "tokyo-night",
   refresh_interval_ms: 1500,
   show_advanced_tab: true,
@@ -58,12 +59,18 @@ export const App: React.FC = () => {
   const [previewTheme, setPreviewTheme] = useState<ThemeName | null>(null);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
-  const [isWindowVisible, setIsWindowVisible] = useState(true);
+  const [isWindowVisible, setIsWindowVisible] = useState<boolean>(
+    () => !isWebViewBridge()
+  );
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const activeTabRef = useRef<ActiveTab>(activeTab);
   activeTabRef.current = activeTab;
+  const isWindowVisibleRef = useRef<boolean>(isWindowVisible);
+  isWindowVisibleRef.current = isWindowVisible;
+  const requestIdRef = useRef(0);
+  const hasLoadedRef = useRef(false);
 
   const activeTheme = previewTheme ?? settings.theme;
 
@@ -86,21 +93,34 @@ export const App: React.FC = () => {
 
   const fetchPorts = useCallback(
     async (tab: PortTab, manual = false) => {
+      const reqId = ++requestIdRef.current;
       if (manual) {
         setIsRefreshing(true);
       }
+      if (!hasLoadedRef.current) {
+        setIsLoading(true);
+      }
       try {
         const res = await listPorts(tab);
+        if (reqId !== requestIdRef.current) {
+          return;
+        }
+        hasLoadedRef.current = true;
         setItems(res.items ?? []);
         setDevCount(res.dev_count ?? 0);
         setTotalCount(res.total_count ?? 0);
         setListError(res.error);
       } catch (err) {
+        if (reqId !== requestIdRef.current) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : "Failed to scan ports";
         setListError(msg);
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (reqId === requestIdRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
     []
@@ -119,14 +139,19 @@ export const App: React.FC = () => {
     refreshSettings();
 
     const onShown = () => {
-      setIsWindowVisible(true);
       refreshSettings();
-      const currentTab = activeTabRef.current;
-      if (currentTab !== "settings") {
-        void fetchPorts(currentTab, true);
+      if (isWindowVisibleRef.current) {
+        const currentTab = activeTabRef.current;
+        if (currentTab !== "settings") {
+          void fetchPorts(currentTab, true);
+        }
+      } else {
+        isWindowVisibleRef.current = true;
+        setIsWindowVisible(true);
       }
     };
     const onHidden = () => {
+      isWindowVisibleRef.current = false;
       setIsWindowVisible(false);
     };
 
@@ -140,7 +165,6 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeTab === "settings" || !isWindowVisible) return;
-    setIsLoading(true);
     void fetchPorts(activeTab);
 
     const intervalMs = Math.max(500, settings.refresh_interval_ms || 1500);
@@ -150,6 +174,60 @@ export const App: React.FC = () => {
 
     return () => window.clearInterval(id);
   }, [activeTab, isWindowVisible, settings.refresh_interval_ms, fetchPorts]);
+
+  // Block default browser interactions inside WebView2 without affecting text inputs
+  useEffect(() => {
+    if (!isWebViewBridge()) return;
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    const onBrowserKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F5") {
+        e.preventDefault();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (
+          key === "r" ||
+          e.code === "KeyR" ||
+          key === "p" ||
+          e.code === "KeyP" ||
+          key === "+" ||
+          key === "=" ||
+          key === "-" ||
+          key === "_" ||
+          key === "0" ||
+          e.code === "Equal" ||
+          e.code === "Minus" ||
+          e.code === "Digit0" ||
+          e.code === "NumpadAdd" ||
+          e.code === "NumpadSubtract" ||
+          e.code === "Numpad0"
+        ) {
+          e.preventDefault();
+        }
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("keydown", onBrowserKeyDown);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("keydown", onBrowserKeyDown);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   // If advanced tab gets disabled while viewing it, switch back to dev
   useEffect(() => {

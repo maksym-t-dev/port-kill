@@ -1,5 +1,6 @@
 import React from "react";
 import type { ToastState } from "../types";
+import { isHotkeyDisabled } from "../utils/hotkey";
 
 interface FooterProps {
   toast: ToastState | null;
@@ -8,6 +9,8 @@ interface FooterProps {
 }
 
 export const Footer: React.FC<FooterProps> = ({ toast, hotkey, onOpenTUI }) => {
+  const displayHotkey = isHotkeyDisabled(hotkey) ? "" : hotkey.trim();
+
   return (
     <footer className="pk-footer">
       <div className="pk-toast-area" aria-live="polite">
@@ -18,7 +21,7 @@ export const Footer: React.FC<FooterProps> = ({ toast, hotkey, onOpenTUI }) => {
         ) : (
           <span className="pk-footer-hint">
             <span className="mono">/</span> Search · <span className="mono">Esc</span> Hide
-            {hotkey ? ` · ${hotkey}` : ""}
+            {displayHotkey ? ` · ${displayHotkey}` : ""}
           </span>
         )}
       </div>
