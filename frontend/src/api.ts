@@ -1,0 +1,302 @@
+import type {
+  KillResponse,
+  PortItem,
+  PortListResponse,
+  PortTab,
+  SettingsDTO,
+} from "./types";
+
+const MOCK_ITEMS: PortItem[] = [
+  {
+    key: "TCP:127.0.0.1:3000:18420",
+    port: 3000,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "127.0.0.1",
+    status: "LISTEN",
+    pid: 18420,
+    ppid: 9104,
+    parent_name: "WindowsTerminal.exe",
+    process_name: "node.exe",
+    cmdline: "node C:\\Projects\\acme-web\\node_modules\\.bin\\next dev -p 3000",
+    exe: "C:\\Program Files\\nodejs\\node.exe",
+    cwd: "D:\\Projects\\acme-web",
+    cpu_percent: 1.8,
+    memory_rss: 214958080,
+    memory_formatted: "205 MB",
+    uptime_seconds: 2640,
+    uptime_formatted: "44m",
+    children_count: 2,
+    tag: "Next.js",
+    category: "web",
+    is_favorite: true,
+    is_system: false,
+    read_only: false,
+  },
+  {
+    key: "TCP:127.0.0.1:5173:22108",
+    port: 5173,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "127.0.0.1",
+    status: "LISTEN",
+    pid: 22108,
+    ppid: 14512,
+    parent_name: "Code.exe",
+    process_name: "node.exe",
+    cmdline: "node ./node_modules/vite/bin/vite.js --port 5173",
+    exe: "C:\\Program Files\\nodejs\\node.exe",
+    cwd: "D:\\MyProjects\\PortKill\\frontend",
+    cpu_percent: 0.6,
+    memory_rss: 117440512,
+    memory_formatted: "112 MB",
+    uptime_seconds: 810,
+    uptime_formatted: "13m",
+    children_count: 1,
+    tag: "Vite",
+    category: "web",
+    is_favorite: true,
+    is_system: false,
+    read_only: false,
+  },
+  {
+    key: "TCP:127.0.0.1:8080:16740",
+    port: 8080,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "127.0.0.1",
+    status: "LISTEN",
+    pid: 16740,
+    ppid: 9104,
+    parent_name: "WindowsTerminal.exe",
+    process_name: "api-server.exe",
+    cmdline: "go run ./cmd/server --addr :8080",
+    exe: "D:\\Projects\\acme-api\\tmp\\api-server.exe",
+    cwd: "D:\\Projects\\acme-api",
+    cpu_percent: 0.4,
+    memory_rss: 39845888,
+    memory_formatted: "38 MB",
+    uptime_seconds: 5120,
+    uptime_formatted: "1h 25m",
+    children_count: 0,
+    tag: "Go API",
+    category: "runtime",
+    is_favorite: true,
+    is_system: false,
+    read_only: false,
+  },
+  {
+    key: "TCP:127.0.0.1:5432:7840",
+    port: 5432,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "127.0.0.1",
+    status: "LISTEN",
+    pid: 7840,
+    ppid: 4120,
+    parent_name: "com.docker.backend.exe",
+    process_name: "postgres.exe",
+    cmdline: "postgres -D C:\\Program Files\\PostgreSQL\\16\\data",
+    exe: "C:\\Program Files\\PostgreSQL\\16\\bin\\postgres.exe",
+    cwd: "C:\\Program Files\\PostgreSQL\\16\\data",
+    cpu_percent: 0.2,
+    memory_rss: 88080384,
+    memory_formatted: "84 MB",
+    uptime_seconds: 14500,
+    uptime_formatted: "4h 1m",
+    children_count: 4,
+    tag: "Postgres",
+    category: "db",
+    is_favorite: true,
+    is_system: false,
+    read_only: false,
+  },
+  {
+    key: "TCP:127.0.0.1:6379:11320",
+    port: 6379,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "127.0.0.1",
+    status: "LISTEN",
+    pid: 11320,
+    ppid: 4120,
+    parent_name: "com.docker.backend.exe",
+    process_name: "com.docker.backend.exe",
+    cmdline: "docker-proxy -proto tcp -host-ip 127.0.0.1 -host-port 6379",
+    exe: "C:\\Program Files\\Docker\\Docker\\resources\\com.docker.backend.exe",
+    cwd: "C:\\Program Files\\Docker\\Docker\\resources",
+    cpu_percent: 0.1,
+    memory_rss: 27262976,
+    memory_formatted: "26 MB",
+    uptime_seconds: 14480,
+    uptime_formatted: "4h 1m",
+    children_count: 0,
+    tag: "Redis",
+    category: "container",
+    is_favorite: true,
+    is_system: false,
+    read_only: false,
+  },
+  {
+    key: "TCP:0.0.0.0:135:1084",
+    port: 135,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "0.0.0.0",
+    status: "LISTEN",
+    pid: 1084,
+    ppid: 724,
+    parent_name: "services.exe",
+    process_name: "svchost.exe",
+    cmdline: "C:\\WINDOWS\\system32\\svchost.exe -k rpcss -p",
+    exe: "C:\\Windows\\System32\\svchost.exe",
+    cpu_percent: 0.1,
+    memory_rss: 18874368,
+    memory_formatted: "18 MB",
+    uptime_seconds: 86400,
+    uptime_formatted: "1d 0h",
+    children_count: 0,
+    tag: "RPC",
+    category: "system",
+    is_favorite: false,
+    is_system: true,
+    system_reason: "Core Windows RPC Endpoint Mapper",
+    read_only: true,
+  },
+  {
+    key: "TCP:0.0.0.0:445:4",
+    port: 445,
+    protocol: "TCP",
+    family: "IPv4",
+    local_addr: "0.0.0.0",
+    status: "LISTEN",
+    pid: 4,
+    ppid: 0,
+    process_name: "System",
+    cpu_percent: 0.3,
+    memory_rss: 4194304,
+    memory_formatted: "4 MB",
+    uptime_seconds: 86400,
+    uptime_formatted: "1d 0h",
+    children_count: 0,
+    tag: "SMB Kernel",
+    category: "system",
+    is_favorite: false,
+    is_system: true,
+    system_reason: "Windows NT Kernel & System process",
+    read_only: true,
+  },
+  {
+    key: "UDP:0.0.0.0:5353:4820",
+    port: 5353,
+    protocol: "UDP",
+    family: "IPv4",
+    local_addr: "0.0.0.0",
+    status: "NONE",
+    pid: 4820,
+    ppid: 724,
+    parent_name: "services.exe",
+    process_name: "dnscache",
+    exe: "C:\\Windows\\System32\\svchost.exe",
+    cpu_percent: 0.0,
+    memory_rss: 12582912,
+    memory_formatted: "12 MB",
+    uptime_seconds: 86400,
+    uptime_formatted: "1d 0h",
+    children_count: 0,
+    tag: "mDNS",
+    category: "system",
+    is_favorite: false,
+    is_system: true,
+    system_reason: "Windows DNS Client service",
+    read_only: true,
+  },
+];
+
+let mockItems = [...MOCK_ITEMS];
+let mockSettings: SettingsDTO = {
+  hotkey: "Ctrl+Shift+P",
+  theme: "tokyo-night",
+  refresh_interval_ms: 1500,
+  show_advanced_tab: true,
+  autostart: false,
+};
+
+export const isWebViewBridge = (): boolean =>
+  typeof window !== "undefined" && typeof window.pkListPorts === "function";
+
+export async function listPorts(tab: PortTab): Promise<PortListResponse> {
+  if (window.pkListPorts) {
+    return window.pkListPorts(tab);
+  }
+  const devItems = mockItems.filter((item) => !item.is_system && !item.read_only);
+  return {
+    items: tab === "dev" ? devItems : mockItems,
+    dev_count: devItems.length,
+    total_count: mockItems.length,
+  };
+}
+
+export async function killPort(pid: number, tree: boolean): Promise<KillResponse> {
+  if (window.pkKillPort) {
+    return window.pkKillPort(pid, tree);
+  }
+  const target = mockItems.find((item) => item.pid === pid);
+  if (!target) {
+    return {
+      success: false,
+      pid,
+      killed_count: 0,
+      error: `Process ${pid} not found`,
+    };
+  }
+  if (target.is_system || target.read_only) {
+    return {
+      success: false,
+      pid,
+      killed_count: 0,
+      error: "Protected OS process cannot be terminated",
+    };
+  }
+  const killedCount = tree ? 1 + target.children_count : 1;
+  mockItems = mockItems.filter((item) => item.pid !== pid);
+  return {
+    success: true,
+    pid,
+    killed_count: killedCount,
+    message: tree
+      ? `Stopped ${target.process_name} tree (${killedCount} processes)`
+      : `Stopped ${target.process_name} (PID ${pid})`,
+  };
+}
+
+export async function getSettings(): Promise<SettingsDTO> {
+  if (window.pkGetSettings) {
+    return window.pkGetSettings();
+  }
+  return { ...mockSettings };
+}
+
+export async function saveSettings(req: SettingsDTO): Promise<SettingsDTO> {
+  if (window.pkSaveSettings) {
+    return window.pkSaveSettings(req);
+  }
+  mockSettings = {
+    ...req,
+    hotkey_error: undefined,
+  };
+  return { ...mockSettings };
+}
+
+export async function openTUI(): Promise<boolean> {
+  if (window.pkOpenTUI) {
+    return window.pkOpenTUI();
+  }
+  return true;
+}
+
+export async function hideWindow(): Promise<void> {
+  if (window.pkHideWindow) {
+    return window.pkHideWindow();
+  }
+}

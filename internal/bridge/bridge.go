@@ -1,0 +1,428 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"portkill/internal/config"
+	"portkill/internal/ports"
+	"portkill/internal/process"
+)
+
+const (
+	protectedProcessError = "Protected OS process cannot be terminated from Popover UI"
+	scanTimeout           = 3 * time.Second
+	killTimeout           = 5 * time.Second
+	minRefreshIntervalMs  = 500
+)
+
+// PortItem is the JSON DTO returned to the WebView2 frontend for each socket entry.
+type PortItem struct {
+	Key             string  `json:"key"`
+	Port            uint32  `json:"port"`
+	Protocol        string  `json:"protocol"`
+	Family          string  `json:"family"`
+	LocalAddr       string  `json:"local_addr"`
+	RemoteAddr      string  `json:"remote_addr,omitempty"`
+	Status          string  `json:"status"`
+	PID             int32   `json:"pid"`
+	PPID            int32   `json:"ppid"`
+	ParentName      string  `json:"parent_name,omitempty"`
+	ProcessName     string  `json:"process_name"`
+	Cmdline         string  `json:"cmdline,omitempty"`
+	Exe             string  `json:"exe,omitempty"`
+	Cwd             string  `json:"cwd,omitempty"`
+	CPUPercent      float64 `json:"cpu_percent"`
+	MemoryRSS       uint64  `json:"memory_rss"`
+	MemoryFormatted string  `json:"memory_formatted"`
+	UptimeSeconds   int64   `json:"uptime_seconds"`
+	UptimeFormatted string  `json:"uptime_formatted"`
+	ChildrenCount   int     `json:"children_count"`
+	Tag             string  `json:"tag,omitempty"`
+	Category        string  `json:"category"`
+	IsFavorite      bool    `json:"is_favorite"`
+	IsSystem        bool    `json:"is_system"`
+	SystemReason    string  `json:"system_reason,omitempty"`
+	ReadOnly        bool    `json:"read_only"`
+}
+
+// PortListResponse wraps the scanned port list and counts for the popover UI.
+type PortListResponse struct {
+	Items      []PortItem `json:"items"`
+	DevCount   int        `json:"dev_count"`
+	TotalCount int        `json:"total_count"`
+	Error      string     `json:"error,omitempty"`
+}
+
+// KillResponse describes the outcome of a process termination request from the UI.
+type KillResponse struct {
+	Success     bool   `json:"success"`
+	PID         int32  `json:"pid"`
+	KilledCount int    `json:"killed_count"`
+	Message     string `json:"message,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// SettingsDTO represents user settings exchanged with the WebView2 settings view.
+type SettingsDTO struct {
+	Hotkey            string `json:"hotkey"`
+	Theme             string `json:"theme"`
+	RefreshIntervalMs int    `json:"refresh_interval_ms"`
+	ShowAdvancedTab   bool   `json:"show_advanced_tab"`
+	Autostart         bool   `json:"autostart"`
+	HotkeyError       string `json:"hotkey_error,omitempty"`
+}
+
+// HostHooks connects the bridge to desktop host capabilities (tray, hotkey, autostart, TUI).
+type HostHooks struct {
+	GetAutostart      func() (bool, error)
+	SetAutostart      func(enabled bool) error
+	ApplyHotkey       func(hotkey string) error
+	OpenTUI           func() error
+	HideWindow        func()
+	OnDevCountChanged func(devCount int)
+	SaveConfigFunc    func(cfg config.Config) error
+}
+
+// Bridge exposes PortKill backend operations to the WebView2 desktop frontend.
+type Bridge struct {
+	scanner ports.Scanner
+	killer  process.Killer
+	hooks   HostHooks
+
+	mu          sync.Mutex
+	cfg         config.Config
+	lastEntries map[int32]ports.PortEntry
+}
+
+// New constructs a Bridge backed by scanner, killer, initial config, and desktop host hooks.
+func New(scanner ports.Scanner, killer process.Killer, cfg config.Config, hooks HostHooks) *Bridge {
+	if hooks.SaveConfigFunc == nil {
+		hooks.SaveConfigFunc = config.Save
+	}
+	return &Bridge{
+		scanner:     scanner,
+		killer:      killer,
+		hooks:       hooks,
+		cfg:         cfg,
+		lastEntries: make(map[int32]ports.PortEntry),
+	}
+}
+
+// ListPorts scans active sockets for the requested tab ("dev" or "advanced").
+func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
+	if b.scanner == nil {
+		err := errors.New("port scanner is not configured")
+		return PortListResponse{Items: []PortItem{}, Error: err.Error()}, err
+	}
+
+	includeAll := tab == "advanced"
+	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+	defer cancel()
+
+	entries, err := b.scanner.Scan(ctx, ports.ScanOptions{IncludeAll: includeAll})
+	if err != nil {
+		return PortListResponse{Items: []PortItem{}, Error: err.Error()}, err
+	}
+
+	b.mu.Lock()
+	cfg := b.cfg
+	nextCache := make(map[int32]ports.PortEntry, len(entries))
+	items := make([]PortItem, 0, len(entries))
+	devCount := 0
+
+	for _, e := range entries {
+		cacheEntryForPID(nextCache, e)
+
+		listening := e.IsListening()
+		if listening && !e.IsSystem {
+			devCount++
+		}
+
+		if !includeAll && (e.IsSystem || !listening) {
+			continue
+		}
+
+		items = append(items, toPortItem(e, cfg.IsFavorite(e.Port)))
+	}
+	b.lastEntries = nextCache
+	b.mu.Unlock()
+
+	if b.hooks.OnDevCountChanged != nil {
+		b.hooks.OnDevCountChanged(devCount)
+	}
+
+	return PortListResponse{
+		Items:      items,
+		DevCount:   devCount,
+		TotalCount: len(entries),
+	}, nil
+}
+
+// KillPort terminates a non-system process by PID (and optionally its child tree).
+func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
+	if pid <= 0 || int(pid) == os.Getpid() {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   protectedProcessError,
+		}, nil
+	}
+
+	b.mu.Lock()
+	cached, hasCached := b.lastEntries[pid]
+	b.mu.Unlock()
+
+	var procName string
+	var accessDenied bool
+	var cachedSystem bool
+	if hasCached {
+		procName = cached.ProcessName
+		accessDenied = cached.AccessDenied
+		cachedSystem = cached.IsSystem
+	}
+
+	assessedSystem, _ := ports.AssessSafety(pid, procName, accessDenied)
+	if cachedSystem || assessedSystem {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   protectedProcessError,
+		}, nil
+	}
+
+	if b.killer == nil {
+		err := errors.New("process killer is not configured")
+		return KillResponse{Success: false, PID: pid, Error: err.Error()}, err
+	}
+
+	mode := process.ModeGraceful
+	if tree {
+		mode = process.ModeTree
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+	defer cancel()
+
+	res := b.killer.Kill(ctx, pid, mode)
+	if res.Err != nil {
+		return KillResponse{
+			Success:     false,
+			PID:         pid,
+			KilledCount: res.KilledCount,
+			Error:       res.Err.Error(),
+		}, nil
+	}
+
+	msg := fmt.Sprintf("Terminated PID %d", pid)
+	if tree && res.KilledCount > 1 {
+		msg = fmt.Sprintf("Terminated process tree for PID %d (%d processes)", pid, res.KilledCount)
+	}
+
+	return KillResponse{
+		Success:     true,
+		PID:         pid,
+		KilledCount: res.KilledCount,
+		Message:     msg,
+	}, nil
+}
+
+// GetSettings returns the current configuration and autostart state.
+func (b *Bridge) GetSettings() (SettingsDTO, error) {
+	b.mu.Lock()
+	cfg := b.cfg
+	b.mu.Unlock()
+
+	autostart := false
+	if b.hooks.GetAutostart != nil {
+		val, err := b.hooks.GetAutostart()
+		if err != nil {
+			return SettingsDTO{}, err
+		}
+		autostart = val
+	}
+
+	return SettingsDTO{
+		Hotkey:            cfg.Hotkey,
+		Theme:             cfg.Theme,
+		RefreshIntervalMs: cfg.RefreshIntervalMs,
+		ShowAdvancedTab:   cfg.ShowAdvancedTab,
+		Autostart:         autostart,
+	}, nil
+}
+
+// SaveSettings validates, applies, and persists updated desktop preferences.
+func (b *Bridge) SaveSettings(req SettingsDTO) (SettingsDTO, error) {
+	theme := normalizeTheme(req.Theme)
+	interval := req.RefreshIntervalMs
+	if interval < minRefreshIntervalMs {
+		interval = minRefreshIntervalMs
+	}
+	hotkey := strings.TrimSpace(req.Hotkey)
+
+	b.mu.Lock()
+	nextCfg := b.cfg
+	b.mu.Unlock()
+
+	nextCfg.Theme = theme
+	nextCfg.RefreshIntervalMs = interval
+	nextCfg.Hotkey = hotkey
+	nextCfg.ShowAdvancedTab = req.ShowAdvancedTab
+
+	if b.hooks.SetAutostart != nil {
+		if err := b.hooks.SetAutostart(req.Autostart); err != nil {
+			return SettingsDTO{}, err
+		}
+	}
+
+	saveFn := b.hooks.SaveConfigFunc
+	if saveFn == nil {
+		saveFn = config.Save
+	}
+	if err := saveFn(nextCfg); err != nil {
+		return SettingsDTO{}, err
+	}
+
+	b.mu.Lock()
+	b.cfg = nextCfg
+	b.mu.Unlock()
+
+	var hotkeyErr string
+	if b.hooks.ApplyHotkey != nil {
+		if err := b.hooks.ApplyHotkey(nextCfg.Hotkey); err != nil {
+			hotkeyErr = err.Error()
+		}
+	}
+
+	return SettingsDTO{
+		Hotkey:            nextCfg.Hotkey,
+		Theme:             nextCfg.Theme,
+		RefreshIntervalMs: nextCfg.RefreshIntervalMs,
+		ShowAdvancedTab:   nextCfg.ShowAdvancedTab,
+		Autostart:         req.Autostart,
+		HotkeyError:       hotkeyErr,
+	}, nil
+}
+
+// OpenTUI launches the terminal UI via the host hook.
+func (b *Bridge) OpenTUI() (bool, error) {
+	if b.hooks.OpenTUI == nil {
+		return false, errors.New("open TUI hook is not configured")
+	}
+	if err := b.hooks.OpenTUI(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// HideWindow hides the desktop popover window via the host hook.
+func (b *Bridge) HideWindow() {
+	if b.hooks.HideWindow != nil {
+		b.hooks.HideWindow()
+	}
+}
+
+func cacheEntryForPID(cache map[int32]ports.PortEntry, entry ports.PortEntry) {
+	if prev, exists := cache[entry.PID]; exists {
+		if prev.IsSystem && !entry.IsSystem {
+			return
+		}
+		if prev.AccessDenied && !entry.AccessDenied {
+			entry.AccessDenied = true
+		}
+	}
+	cache[entry.PID] = entry
+}
+
+func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
+	var uptimeSeconds int64
+	if e.Uptime > 0 {
+		uptimeSeconds = int64(e.Uptime.Seconds())
+	}
+
+	return PortItem{
+		Key:             e.Key(),
+		Port:            e.Port,
+		Protocol:        string(e.Protocol),
+		Family:          e.Family,
+		LocalAddr:       e.LocalAddr,
+		RemoteAddr:      e.RemoteAddr,
+		Status:          e.Status,
+		PID:             e.PID,
+		PPID:            e.PPID,
+		ParentName:      e.ParentName,
+		ProcessName:     e.ProcessName,
+		Cmdline:         e.Cmdline,
+		Exe:             e.Exe,
+		Cwd:             e.Cwd,
+		CPUPercent:      e.CPUPercent,
+		MemoryRSS:       e.MemoryRSS,
+		MemoryFormatted: formatBytes(e.MemoryRSS),
+		UptimeSeconds:   uptimeSeconds,
+		UptimeFormatted: formatUptime(e.Uptime),
+		ChildrenCount:   e.ChildrenCount,
+		Tag:             e.Tag,
+		Category:        string(e.Category),
+		IsFavorite:      isFavorite,
+		IsSystem:        e.IsSystem,
+		SystemReason:    e.SystemReason,
+		ReadOnly:        e.IsSystem,
+	}
+}
+
+func normalizeTheme(theme string) string {
+	switch strings.ToLower(strings.TrimSpace(theme)) {
+	case "tokyo-night", "catppuccin", "nord":
+		return strings.ToLower(strings.TrimSpace(theme))
+	default:
+		return "tokyo-night"
+	}
+}
+
+func formatBytes(b uint64) string {
+	if b == 0 {
+		return "—"
+	}
+	const (
+		kb = 1024
+		mb = kb * 1024
+		gb = mb * 1024
+	)
+	switch {
+	case b >= gb:
+		return fmt.Sprintf("%.1f GB", float64(b)/float64(gb))
+	case b >= mb:
+		return fmt.Sprintf("%.0f MB", float64(b)/float64(mb))
+	case b >= kb:
+		return fmt.Sprintf("%.0f KB", float64(b)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func formatUptime(d time.Duration) string {
+	if d <= 0 {
+		return "—"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		h := int(d.Hours())
+		m := int(d.Minutes()) % 60
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
+		return fmt.Sprintf("%dh %dm", h, m)
+	}
+	days := int(d.Hours()) / 24
+	return fmt.Sprintf("%dd", days)
+}

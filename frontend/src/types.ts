@@ -1,0 +1,83 @@
+export type PortCategory =
+  | "web"
+  | "db"
+  | "runtime"
+  | "container"
+  | "system"
+  | "other";
+
+export type ThemeName = "tokyo-night" | "catppuccin" | "nord";
+
+export type PortTab = "dev" | "advanced";
+
+export type ActiveTab = PortTab | "settings";
+
+export interface PortItem {
+  key: string;
+  port: number;
+  protocol: string;
+  family: string;
+  local_addr: string;
+  remote_addr?: string;
+  status: string;
+  pid: number;
+  ppid: number;
+  parent_name?: string;
+  process_name: string;
+  cmdline?: string;
+  exe?: string;
+  cwd?: string;
+  cpu_percent: number;
+  memory_rss: number;
+  memory_formatted: string;
+  uptime_seconds: number;
+  uptime_formatted: string;
+  children_count: number;
+  tag?: string;
+  category: PortCategory;
+  is_favorite: boolean;
+  is_system: boolean;
+  system_reason?: string;
+  read_only: boolean;
+}
+
+export interface PortListResponse {
+  items: PortItem[];
+  dev_count: number;
+  total_count: number;
+  error?: string;
+}
+
+export interface KillResponse {
+  success: boolean;
+  pid: number;
+  killed_count: number;
+  message?: string;
+  error?: string;
+}
+
+export interface SettingsDTO {
+  hotkey: string;
+  theme: ThemeName;
+  refresh_interval_ms: number;
+  show_advanced_tab: boolean;
+  autostart: boolean;
+  hotkey_error?: string;
+}
+
+export interface ToastState {
+  id: number;
+  kind: "success" | "error" | "info";
+  message: string;
+}
+
+declare global {
+  interface Window {
+    pkListPorts?: (tab: PortTab) => Promise<PortListResponse>;
+    pkKillPort?: (pid: number, tree: boolean) => Promise<KillResponse>;
+    pkGetSettings?: () => Promise<SettingsDTO>;
+    pkSaveSettings?: (req: SettingsDTO) => Promise<SettingsDTO>;
+    pkOpenTUI?: () => Promise<boolean>;
+    pkHideWindow?: () => Promise<void>;
+  }
+}
