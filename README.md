@@ -1,40 +1,267 @@
 # PortKill
 
-A fast, cross-platform CLI & TUI local port and process manager written in Go with [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss).
+[![CI](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml/badge.svg)](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml)
+![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
+![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555555)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**PortKill** is a fast, local port and process manager written in Go. Find what is occupying `:3000`, inspect the process command line and child tree, and terminate it cleanly — from a one-liner CLI, an interactive terminal UI ([Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss](https://github.com/charmbracelet/lipgloss)), or a native Windows System Tray popover.
+
+---
+
+## Platform Support
+
+| Interface | Binary | Windows | macOS | Linux |
+|---|---|:---:|:---:|:---:|
+| **Quick CLI** (`portkill 3000`, `ls`) | `portkill` | Yes | Yes | Yes |
+| **Interactive TUI** (`portkill`) | `portkill` | Yes | Yes | Yes |
+| **System Tray + Popover UI** | `portkill-tray.exe` | Yes | — | — |
+
+---
 
 ## Features
 
-- **Interactive TUI (`portkill`)** with live auto-refresh, fuzzy filtering (`/`), sorting (`s`), and theme switching (`t`: `tokyo-night`, `catppuccin`, `nord`).
-- **Smart Service Detection**: Automatically tags dev servers (`Next.js`, `Vite`, `Astro`, `Django`, `FastAPI`, `Postgres`, `Redis`, `Docker`, `Ollama`, etc.).
-- **Instant Kill & Tree-Kill**: Press `x` for immediate termination or `X` to kill the entire process tree (preventing orphaned child processes from `npm run dev` / `concurrently`).
-- **Safety Guardrails**: Core OS/system processes (`🔒`) and batch kills ask for confirmation; regular dev servers terminate immediately.
-- **Process Inspector (`Tab`)**: View full command line, working directory (`CWD`), parent process (`PPID`), and child process count.
-- **Quick CLI Mode**:
-  - `portkill 3000` — instantly kill whatever is listening on `:3000`
-  - `portkill -t 3000` — tree-kill `:3000` and all its child processes
-  - `portkill ls` / `portkill ls --json` — print active ports to stdout
+- **Quick CLI Mode** — kill processes by port (`portkill 3000`, `portkill 3000 8080`, `portkill :3000`), tree-kill with children (`-t`), force-kill (`-f`), or list active sockets (`portkill ls`, `portkill ls --json`).
+- **Interactive TUI (`portkill`)** — live auto-refresh, live substring filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
+- **Smart Service Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Go`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.) using boundary-aware matching.
+- **Instant Kill & Tree-Kill** — kill a single process (`x`) or recursively terminate its entire descendant tree (`X` / `-t`) so wrappers like `npm run dev`, `pnpm`, or `concurrently` leave no orphan processes behind.
+  - On **macOS / Linux**, standard kill sends graceful `SIGTERM` first and escalates to `SIGKILL` after 600 ms if the process does not exit (`-f` sends `SIGKILL` immediately).
+  - On **Windows**, termination uses `TerminateProcess`.
+- **Layered Safety Guardrails**:
+  - **TUI:** core OS/system processes (`🔒`) and multi-select batch kills ask for confirmation (`confirm_on_system`, `confirm_on_batch`); single dev servers terminate immediately.
+  - **CLI:** system processes prompt for confirmation unless `-y` is passed; regular dev ports terminate immediately (including multi-port commands like `portkill 3000 8080`).
+  - **Windows Popover UI:** core OS/system processes are strictly **read-only** (`🔒 Protected OS`) and blocked on the Go backend (including PID reuse checks via `CreateTime`); sensitive dev workloads (databases, containers, IDEs) use 2-step click-to-arm confirmation (`Kill` → `Confirm?`).
+- **Windows System Tray + Popover (`portkill-tray.exe`)** — runs quietly in the tray with zero local HTTP server (embedded WebView2 + native Go RPC bridge). Open via tray click, re-launching `portkill-tray.exe`, or global hotkey `Ctrl+Alt+Shift+P` (customizable or disableable in Settings).
 
-- **Desktop System Tray + Popover (`portkill-tray.exe`)**:
-  - Lives quietly in the Windows system tray; open with tray click or `Ctrl+Shift+P` (customizable in Settings).
-  - **Dev Ports** tab hides OS background noise and allows instant `Kill` / `Tree-Kill` for user/dev servers.
-  - **Advanced** diagnostics tab displays all ports with **read-only protection** (`🔒 Protected OS`) for Windows system processes.
-  - **Settings** tab configures global hotkey, theme (`Tokyo Night`, `Catppuccin`, `Nord`), refresh interval, Windows autostart, and Advanced tab visibility.
+---
 
-## Build & Run
+## Installation
+
+### Prerequisites
+
+- **CLI / TUI (all OS):** [Go 1.26+](https://go.dev/dl/)
+- **Windows System Tray + Popover (Windows only):**
+  - [Go 1.26+](https://go.dev/dl/)
+  - [Node.js 20+](https://nodejs.org/) (with `npm`) to build the embedded UI bundle
+  - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on Windows 11 and most Windows 10 installations)
+
+---
+
+### Option 1: Quick Install CLI & TUI (`go install` — Windows, macOS, Linux)
 
 ```bash
-# CLI / TUI
+go install github.com/maksym-t-dev/port-kill/cmd/portkill@latest
+```
+
+> **Note:** `go install` installs the `portkill` CLI/TUI binary into `$(go env GOPATH)/bin`.
+> If `portkill` is not found in your terminal, add Go's `bin` directory to your `PATH`:
+>
+> - **macOS (`~/.zshrc`) / Linux (`~/.bashrc` or `~/.zshrc`):**
+>   ```bash
+>   export PATH="$(go env GOPATH)/bin:$PATH"
+>   ```
+> - **Windows (PowerShell — current user):**
+>   ```powershell
+>   $goBin = Join-Path (go env GOPATH) "bin"
+>   [Environment]::SetEnvironmentVariable("Path", "$env:Path;$goBin", "User")
+>   ```
+>   *(Restart your terminal after updating `PATH`.)*
+>
+> **Windows Tray note:** Do **not** install `cmd/portkill-tray` via `go install` — the compiled frontend bundle (`frontend/dist/index.html`) is not committed to Git, so `portkill-tray.exe` must be built from source (see below).
+
+---
+
+### Option 2: Build from Source
+
+#### macOS & Linux (CLI + TUI)
+
+```bash
+git clone https://github.com/maksym-t-dev/port-kill.git
+cd port-kill
+go build -o portkill ./cmd/portkill
+./portkill
+```
+
+To install system-wide (optional):
+
+```bash
+sudo mv portkill /usr/local/bin/portkill
+```
+
+#### Windows (CLI + TUI + System Tray Popover)
+
+Commands below work in **Windows PowerShell 5.1**, **PowerShell 7 (`pwsh`)**, and **Command Prompt**:
+
+```powershell
+git clone https://github.com/maksym-t-dev/port-kill.git
+cd port-kill
+
+# 1. Build the CLI / TUI binary
 go build -o portkill.exe ./cmd/portkill
-./portkill.exe
 
-# Windows System Tray + Popover UI
-cd frontend && npm install && npm run build && cd ..
+# 2. Build the embedded single-file frontend bundle for the Tray Popover
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 3. Build the Windows System Tray GUI binary (no console window)
 go build -ldflags "-H=windowsgui" -o portkill-tray.exe ./cmd/portkill-tray
-./portkill-tray.exe
 ```
 
-## Run Tests
+Run either binary:
+
+```powershell
+.\portkill.exe          # Interactive TUI
+.\portkill-tray.exe     # System Tray + Popover UI
+```
+
+> **Tip:** Keep `portkill.exe` in the **same folder** as `portkill-tray.exe` (or in your `PATH`) so the **TUI ↗** button in the Popover and **Open Terminal TUI** in the tray menu can launch it.
+
+---
+
+## Usage
+
+### CLI Quick Reference
 
 ```bash
-go test ./...
+# Launch interactive TUI
+portkill
+portkill -p 3000                 # Open TUI pre-filtered to "3000" (does NOT kill)
+portkill -p node -a              # Open TUI filtered to "node", including non-listening sockets
+
+# Instantly kill processes listening on port(s)
+portkill 3000                    # Kill process on :3000
+portkill :3000                   # Leading colon is also accepted
+portkill 3000 8080               # Kill multiple ports
+portkill 3000 -t                 # Tree-kill :3000 and all child processes (flags work before or after ports)
+portkill -p 3000 -p 8080 -t      # Explicit -p/--port flags combined with kill flags (-t, -f, -y)
+portkill kill 3000 -f -y         # Force-kill and skip confirmation prompts
+portkill kill 3000 -a            # Also match non-listening sockets on :3000
+
+# List active ports
+portkill ls                      # Table of listening ports
+portkill ls 5173                 # Filter by port, process name, or tag
+portkill ls -p node -a           # Filter + include all socket states (ESTABLISHED, CONNECTED, etc.)
+portkill ls --json               # Machine-readable JSON output (alias: portkill list)
+
+# Help & version
+portkill --help
+portkill version                 # Prints: portkill v0.2.0
 ```
+
+> **Important distinction:** `portkill -p 3000` (without `-t`, `-f`, or `-y`) launches the **TUI** pre-filtered to `3000`. To kill via `-p`, combine it with a kill flag (`portkill -p 3000 -t`) or use `portkill kill -p 3000` / `portkill 3000`.
+
+### Interactive TUI Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `↑` / `k`, `↓` / `j` | Move selection up / down |
+| `g` / `Home`, `G` / `End` | Jump to top / bottom of list |
+| `/` | Live substring filter (port, process, tag, cmdline, address) |
+| `Esc` | Clear filter / clear selection / close modal |
+| `x` / `Delete` | Kill selected process(es) (`SIGTERM`→`SIGKILL` on Unix, immediate on Windows) |
+| `X` | Tree-kill selected process(es) and all descendants |
+| `Space` | Toggle row in multi-select batch |
+| `c` | Clear multi-select |
+| `l` | Toggle `LISTEN` only vs `ALL` connections |
+| `s` | Cycle sort order (Port / CPU / Memory / PID) |
+| `Tab` / `Enter` | Toggle Process Inspector panel (`Cmdline`, `CWD`, `PPID`, children) |
+| `r` | Force immediate refresh |
+| `t` | Cycle theme (`tokyo-night` → `catppuccin` → `nord`) and save to config |
+| `?` | Show full help overlay |
+| `q` / `Ctrl+C` | Quit |
+
+### Windows System Tray & Popover UI
+
+- **Open / toggle:** click the tray icon, press `Ctrl+Alt+Shift+P`, or re-launch `portkill-tray.exe` (activates the running instance).
+- **Tabs:**
+  - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, and IDEs.
+  - **Advanced** — shows all active sockets with strict read-only protection (`🔒 Protected OS`) for Windows system processes.
+  - **Settings** — configure global hotkey, theme, refresh interval, Windows autostart, and Advanced tab visibility.
+- **Popover shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (including `Copy PID`).
+
+---
+
+## Configuration
+
+PortKill saves user settings automatically when you switch themes (`t`) in the TUI or save Settings in the Windows Tray. You can also edit `config.json` manually:
+
+- **Windows:** `%AppData%\portkill\config.json`
+- **macOS:** `~/Library/Application Support/portkill/config.json`
+- **Linux:** `$XDG_CONFIG_HOME/portkill/config.json` (defaults to `~/.config/portkill/config.json`)
+
+Default configuration:
+
+```json
+{
+  "refresh_interval_ms": 1500,
+  "default_listen_only": true,
+  "theme": "tokyo-night",
+  "favorite_ports": [3000, 3001, 4200, 5173, 8000, 8080, 5432, 6379],
+  "confirm_on_system": true,
+  "confirm_on_batch": true,
+  "hotkey": "Ctrl+Alt+Shift+P",
+  "show_advanced_tab": true
+}
+```
+
+| Field | Scope | Notes |
+|---|---|---|
+| `refresh_interval_ms` | TUI & Tray | Auto-refresh interval in milliseconds (minimum clamped to `500`). |
+| `default_listen_only` | TUI | Start TUI showing only listening sockets (`true`) or all connections (`false`). |
+| `theme` | TUI & Tray | `"tokyo-night"`, `"catppuccin"`, or `"nord"`. |
+| `favorite_ports` | TUI & Tray | Ports highlighted with a star (`★`) and prioritized in Dev Ports. |
+| `confirm_on_system` | CLI & TUI | Prompt before terminating system/protected processes. |
+| `confirm_on_batch` | TUI | Prompt before terminating multiple rows selected with `Space`. |
+| `hotkey` | Windows Tray | Global shortcut (e.g. `"Ctrl+Alt+Shift+P"`). Set `""`, `"none"`, `"off"`, or `"disabled"` to disable. |
+| `show_advanced_tab` | Windows Tray | Show or hide the `Advanced` diagnostics tab in the Popover UI. |
+
+> **Windows Autostart:** Managed separately from `config.json` via the Windows Registry key `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`PortKillTray`) and toggled in the Tray **Settings** tab or tray context menu.
+
+---
+
+## Troubleshooting
+
+- **`portkill: command not found` after `go install`**
+  Make sure `$(go env GOPATH)/bin` is in your `PATH` and restart your shell (see [Option 1](#option-1-quick-install-cli--tui-go-install--windows-macos-linux)).
+- **`permission denied` or missing process command lines (`Cmd`)**
+  Inspecting or terminating processes owned by other users / elevated services requires elevated privileges: run with `sudo portkill` on macOS/Linux, or **Run as Administrator** on Windows.
+- **Global hotkey conflicts or fails to register (Windows Tray)**
+  Open the **Settings** tab in the Popover and pick another shortcut (or `None / Disabled`), or set `"hotkey": "none"` in `%AppData%\portkill\config.json`.
+- **`Could not launch PortKill TUI` when clicking `TUI ↗`**
+  Place `portkill.exe` in the same directory as `portkill-tray.exe`, or ensure `portkill.exe` is available on your `PATH`.
+- **Blank or missing Popover UI on older Windows 10 systems**
+  Install the [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+
+---
+
+## Development & Tests
+
+Go tests and builds work directly on a fresh clone across Windows, macOS, and Linux — even before building `frontend/dist/index.html`:
+
+```bash
+go vet ./...
+go test -count=1 ./...
+go build ./...
+```
+
+Frontend typecheck and single-file bundle build:
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run typecheck
+npm --prefix frontend run build
+```
+
+### Demo Recording
+
+A [VHS](https://github.com/charmbracelet/vhs) tape script is included at [demo/portkill.tape](demo/portkill.tape). It requires `vhs`, PowerShell 7 (`pwsh`), `python` (to spin up a temporary test listener on `:3000`), and `portkill` on your `PATH`:
+
+```bash
+vhs demo/portkill.tape
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

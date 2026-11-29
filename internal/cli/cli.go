@@ -11,13 +11,60 @@ import (
 	"strconv"
 	"strings"
 
-	"portkill/internal/config"
-	"portkill/internal/ports"
-	"portkill/internal/process"
-	"portkill/internal/tui"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/tui"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
+
+var portValueFlags = map[string]bool{
+	"p":    true,
+	"port": true,
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// reorderFlags moves flag tokens (and their values for valueFlags) ahead of
+// positional arguments so Go's flag.FlagSet accepts flags placed after ports
+// (e.g. `portkill 3000 -t`, `portkill 3000 8080 -f -y`).
+func reorderFlags(args []string, valueFlags map[string]bool) []string {
+	var flags []string
+	var positionals []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			trimmed := strings.TrimLeft(arg, "-")
+			if !strings.Contains(trimmed, "=") && valueFlags[trimmed] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+
+	out := make([]string, 0, len(flags)+len(positionals))
+	out = append(out, flags...)
+	out = append(out, positionals...)
+	return out
+}
 
 // Runner executes PortKill CLI subcommands or launches the interactive TUI.
 type Runner struct {
@@ -76,7 +123,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 	fs.BoolVar(&showVer, "version", false, "show version")
 	fs.BoolVar(&showVer, "v", false, "show version")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, portValueFlags)); err != nil {
 		return 2
 	}
 	if showHelp {
@@ -127,7 +174,7 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 	fs.StringVar(&filter, "port", "", "filter by port or query")
 	fs.StringVar(&filter, "p", "", "filter by port or query")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, portValueFlags)); err != nil {
 		return 2
 	}
 	if filter == "" && fs.NArg() > 0 {
@@ -156,11 +203,23 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 		return 0
 	}
 
+	hasCPUSample := false
+	for _, e := range filtered {
+		if e.CPUPercent > 0 {
+			hasCPUSample = true
+			break
+		}
+	}
+
 	fmt.Fprintf(r.Out, "%-8s %-6s %-8s %-20s %-9s %-7s %s\n", "PORT", "PROTO", "PID", "PROCESS", "MEM", "CPU", "TAG / ADDR")
 	for _, e := range filtered {
 		tagAddr := e.LocalAddr
 		if e.Tag != "" {
 			tagAddr = fmt.Sprintf("[%s] %s", e.Tag, e.LocalAddr)
+		}
+		cpuStr := "-"
+		if hasCPUSample {
+			cpuStr = fmt.Sprintf("%.1f%%", e.CPUPercent)
 		}
 		fmt.Fprintf(r.Out, "%-8s %-6s %-8d %-20s %-9s %-7s %s\n",
 			fmt.Sprintf(":%d", e.Port),
@@ -168,7 +227,7 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 			e.PID,
 			tui.Truncate(e.ProcessName, 20),
 			tui.FormatBytes(e.MemoryRSS),
-			fmt.Sprintf("%.1f%%", e.CPUPercent),
+			cpuStr,
 			tagAddr,
 		)
 	}
@@ -179,11 +238,14 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
 	fs.SetOutput(r.Err)
 	var (
+		portFlags  stringSliceFlag
 		tree       bool
 		force      bool
 		yes        bool
 		includeAll bool
 	)
+	fs.Var(&portFlags, "port", "target port to kill")
+	fs.Var(&portFlags, "p", "target port to kill")
 	fs.BoolVar(&tree, "tree", false, "kill process and all child processes")
 	fs.BoolVar(&tree, "t", false, "kill process and all child processes")
 	fs.BoolVar(&force, "force", false, "immediately force kill (SIGKILL)")
@@ -193,18 +255,22 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	fs.BoolVar(&includeAll, "all", false, "match non-listening connections too")
 	fs.BoolVar(&includeAll, "a", false, "match non-listening connections too")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(args, portValueFlags)); err != nil {
 		return 2
 	}
 
-	if fs.NArg() == 0 {
+	rawPorts := make([]string, 0, len(portFlags)+fs.NArg())
+	rawPorts = append(rawPorts, portFlags...)
+	rawPorts = append(rawPorts, fs.Args()...)
+
+	if len(rawPorts) == 0 {
 		fmt.Fprintln(r.Err, "usage: portkill [kill] [-t] [-f] [-y] <port> [port...]")
 		return 2
 	}
 
 	targetPorts := make(map[uint32]bool)
-	orderedPorts := make([]uint32, 0, fs.NArg())
-	for _, raw := range fs.Args() {
+	orderedPorts := make([]uint32, 0, len(rawPorts))
+	for _, raw := range rawPorts {
 		p, ok := parsePortArg(raw)
 		if !ok {
 			fmt.Fprintf(r.Err, "invalid port %q (must be 1-65535)\n", raw)
@@ -240,11 +306,15 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 		return 1
 	}
 
+	var inReader *bufio.Reader
+	if r.In != nil {
+		inReader = bufio.NewReader(r.In)
+	}
 	for _, e := range matched {
 		if e.IsSystem && r.Config.ConfirmOnSystem && !yes {
 			fmt.Fprintf(r.Out, "⚠ %s (PID %d on :%d) is protected (%s). Kill anyway? [y/N]: ",
 				e.ProcessName, e.PID, e.Port, e.SystemReason)
-			if !r.readYes() {
+			if !readYes(inReader) {
 				fmt.Fprintln(r.Out, "Cancelled.")
 				return 0
 			}
@@ -276,11 +346,10 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	return exitCode
 }
 
-func (r *Runner) readYes() bool {
-	if r.In == nil {
+func readYes(reader *bufio.Reader) bool {
+	if reader == nil {
 		return false
 	}
-	reader := bufio.NewReader(r.In)
 	line, err := reader.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false

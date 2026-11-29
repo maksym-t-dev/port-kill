@@ -9,9 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"portkill/internal/config"
-	"portkill/internal/ports"
-	"portkill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
+
+	goprocess "github.com/shirou/gopsutil/v4/process"
 )
 
 const (
@@ -95,10 +97,20 @@ type Bridge struct {
 	killer  process.Killer
 	hooks   HostHooks
 
-	mu          sync.Mutex
-	cfg         config.Config
-	lastEntries map[int32]ports.PortEntry
+	mu             sync.Mutex
+	cfg            config.Config
+	lastEntries    map[int32]ports.PortEntry
+	inspectProcess processInspector
 }
+
+type processInfo struct {
+	name         string
+	createTime   int64
+	accessDenied bool
+	notFound     bool
+}
+
+type processInspector func(ctx context.Context, pid int32) (processInfo, error)
 
 // New constructs a Bridge backed by scanner, killer, initial config, and desktop host hooks.
 func New(scanner ports.Scanner, killer process.Killer, cfg config.Config, hooks HostHooks) *Bridge {
@@ -106,11 +118,12 @@ func New(scanner ports.Scanner, killer process.Killer, cfg config.Config, hooks 
 		hooks.SaveConfigFunc = config.Save
 	}
 	return &Bridge{
-		scanner:     scanner,
-		killer:      killer,
-		hooks:       hooks,
-		cfg:         cfg,
-		lastEntries: make(map[int32]ports.PortEntry),
+		scanner:        scanner,
+		killer:         killer,
+		hooks:          hooks,
+		cfg:            cfg,
+		lastEntries:    make(map[int32]ports.PortEntry),
+		inspectProcess: defaultInspectProcess,
 	}
 }
 
@@ -121,11 +134,13 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 		return PortListResponse{Items: []PortItem{}, Error: err.Error()}, err
 	}
 
-	includeAll := tab == "advanced"
+	showAll := strings.EqualFold(strings.TrimSpace(tab), "advanced")
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
 
-	entries, err := b.scanner.Scan(ctx, ports.ScanOptions{IncludeAll: includeAll})
+	// Always scan with IncludeAll: true so dev_count, total_count, and the PID safety
+	// cache remain consistent regardless of which tab is active.
+	entries, err := b.scanner.Scan(ctx, ports.ScanOptions{IncludeAll: true})
 	if err != nil {
 		return PortListResponse{Items: []PortItem{}, Error: err.Error()}, err
 	}
@@ -144,7 +159,7 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 			devCount++
 		}
 
-		if !includeAll && (e.IsSystem || !listening) {
+		if !showAll && (e.IsSystem || !listening) {
 			continue
 		}
 
@@ -176,7 +191,12 @@ func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
 
 	b.mu.Lock()
 	cached, hasCached := b.lastEntries[pid]
+	inspect := b.inspectProcess
 	b.mu.Unlock()
+
+	if inspect == nil {
+		inspect = defaultInspectProcess
+	}
 
 	var procName string
 	var accessDenied bool
@@ -196,6 +216,66 @@ func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
 		}, nil
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+	defer cancel()
+
+	if hasCached {
+		if cached.CreateTime > 0 {
+			info, err := inspect(ctx, pid)
+			if err != nil {
+				if !isProcessNotFoundErr(err) {
+					if liveSys, _ := ports.AssessSafety(pid, info.name, true); liveSys {
+						return KillResponse{
+							Success: false,
+							PID:     pid,
+							Error:   protectedProcessError,
+						}, nil
+					}
+				}
+			} else if !info.notFound {
+				if info.createTime > 0 && info.createTime != cached.CreateTime {
+					return KillResponse{
+						Success: false,
+						PID:     pid,
+						Error:   fmt.Sprintf("PID %d was reused by another process; refresh the port list and try again", pid),
+					}, nil
+				}
+				if liveSys, _ := ports.AssessSafety(pid, info.name, info.accessDenied); liveSys {
+					return KillResponse{
+						Success: false,
+						PID:     pid,
+						Error:   protectedProcessError,
+					}, nil
+				}
+			}
+		}
+	} else {
+		info, err := inspect(ctx, pid)
+		liveName := info.name
+		liveAccessDenied := info.accessDenied
+		if err != nil {
+			if isProcessNotFoundErr(err) {
+				info.notFound = true
+			} else {
+				liveAccessDenied = true
+			}
+		}
+		if info.notFound {
+			return KillResponse{
+				Success: false,
+				PID:     pid,
+				Error:   fmt.Sprintf("process %d is not running", pid),
+			}, nil
+		}
+		if liveSys, _ := ports.AssessSafety(pid, liveName, liveAccessDenied); liveSys {
+			return KillResponse{
+				Success: false,
+				PID:     pid,
+				Error:   protectedProcessError,
+			}, nil
+		}
+	}
+
 	if b.killer == nil {
 		err := errors.New("process killer is not configured")
 		return KillResponse{Success: false, PID: pid, Error: err.Error()}, err
@@ -205,9 +285,6 @@ func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
 	if tree {
 		mode = process.ModeTree
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
-	defer cancel()
 
 	res := b.killer.Kill(ctx, pid, mode)
 	if res.Err != nil {
@@ -335,8 +412,76 @@ func cacheEntryForPID(cache map[int32]ports.PortEntry, entry ports.PortEntry) {
 		if prev.AccessDenied && !entry.AccessDenied {
 			entry.AccessDenied = true
 		}
+		if prev.CreateTime > 0 && entry.CreateTime == 0 {
+			entry.CreateTime = prev.CreateTime
+		}
 	}
 	cache[entry.PID] = entry
+}
+
+func defaultInspectProcess(ctx context.Context, pid int32) (processInfo, error) {
+	p, err := goprocess.NewProcessWithContext(ctx, pid)
+	if err != nil {
+		if isProcessNotFoundErr(err) {
+			return processInfo{notFound: true}, nil
+		}
+		return processInfo{accessDenied: true}, err
+	}
+
+	var info processInfo
+	name, nameErr := p.NameWithContext(ctx)
+	if nameErr != nil {
+		if isProcessNotFoundErr(nameErr) {
+			return processInfo{notFound: true}, nil
+		}
+		info.accessDenied = true
+	} else {
+		info.name = name
+	}
+
+	ct, ctErr := p.CreateTimeWithContext(ctx)
+	if ctErr == nil && ct > 0 {
+		info.createTime = ct
+	} else if ctErr != nil {
+		if isProcessNotFoundErr(ctErr) {
+			return processInfo{notFound: true}, nil
+		}
+		if isAccessDeniedErr(ctErr) {
+			info.accessDenied = true
+		}
+	}
+
+	return info, nil
+}
+
+func isProcessNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, goprocess.ErrorProcessNotRunning) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrProcessDone) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "not running") ||
+		strings.Contains(msg, "no such process") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "already finished")
+}
+
+func isAccessDeniedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, goprocess.ErrorNotPermitted) || errors.Is(err, os.ErrPermission) || os.IsPermission(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "operation not permitted") ||
+		strings.Contains(msg, "permission denied")
 }
 
 func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {

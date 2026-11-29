@@ -100,11 +100,23 @@ func killSingle(ctx context.Context, pid int32, force bool) error {
 		}
 	}
 
-	return p.KillWithContext(ctx)
+	if err := p.KillWithContext(ctx); err != nil && !isProcessNotFoundErr(err) {
+		return err
+	}
+	return nil
 }
 
 func killTree(ctx context.Context, rootPID int32) (int, error) {
-	order := collectPostOrderPIDs(ctx, rootPID)
+	return killTreeWith(ctx, rootPID, collectPostOrderPIDs, killSingle)
+}
+
+func killTreeWith(
+	ctx context.Context,
+	rootPID int32,
+	collectFn func(context.Context, int32) []int32,
+	killFn func(context.Context, int32, bool) error,
+) (int, error) {
+	order := collectFn(ctx, rootPID)
 	if len(order) == 0 {
 		order = []int32{rootPID}
 	}
@@ -116,12 +128,12 @@ func killTree(ctx context.Context, rootPID int32) (int, error) {
 		if pid <= 0 || int(pid) == os.Getpid() {
 			continue
 		}
-		err := killSingle(ctx, pid, true)
+		err := killFn(ctx, pid, true)
 		if err != nil {
-			if pid == rootPID {
+			if pid == rootPID && !isProcessNotFoundErr(err) {
 				rootErr = err
 			}
-			// Ignore already-exited child processes during tree cleanup.
+			// Ignore already-exited processes during tree cleanup.
 			continue
 		}
 		killed++
@@ -131,6 +143,21 @@ func killTree(ctx context.Context, rootPID int32) (int, error) {
 		return 0, rootErr
 	}
 	return killed, rootErr
+}
+
+func isProcessNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrProcessDone) || errors.Is(err, goprocess.ErrorProcessNotRunning) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "process already finished") ||
+		strings.Contains(msg, "process does not exist") ||
+		strings.Contains(msg, "no such process") ||
+		strings.Contains(msg, "not running")
 }
 
 // collectPostOrderPIDs returns descendants before their parents so child processes

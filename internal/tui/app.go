@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"portkill/internal/config"
-	"portkill/internal/ports"
-	"portkill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -31,6 +31,7 @@ type toastLevel int
 const (
 	toastInfo toastLevel = iota
 	toastSuccess
+	toastWarning
 	toastError
 )
 
@@ -59,12 +60,13 @@ type confirmPayload struct {
 
 // App is the main Bubble Tea model for PortKill.
 type App struct {
-	scanner ports.Scanner
-	killer  process.Killer
-	cfg     config.Config
-	keys    KeyMap
-	styles  Styles
-	themeIdx int
+	scanner    ports.Scanner
+	killer     process.Killer
+	cfg        config.Config
+	saveConfig func(config.Config) error
+	keys       KeyMap
+	styles     Styles
+	themeIdx   int
 
 	width  int
 	height int
@@ -111,6 +113,7 @@ func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, ini
 		scanner:       scanner,
 		killer:        killer,
 		cfg:           cfg,
+		saveConfig:    config.Save,
 		keys:          DefaultKeyMap(),
 		styles:        styles,
 		themeIdx:      themeIdx,
@@ -197,16 +200,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		prevKey := a.currentKey()
 		a.entries = msg.entries
+		a.pruneSelected()
 		a.rebuildFiltered(prevKey)
 		return a, nil
 
 	case killDoneMsg:
 		var cmds []tea.Cmd
 		succeeded := 0
+		failed := 0
 		totalKilled := 0
 		var firstErr error
 		for _, r := range msg.results {
 			if r.Err != nil {
+				failed++
 				if firstErr == nil {
 					firstErr = r.Err
 				}
@@ -222,6 +228,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if firstErr != nil && succeeded == 0 {
 			cmds = append(cmds, a.setToast(fmt.Sprintf("Kill failed: %v", firstErr), toastError))
+		} else if firstErr != nil && succeeded > 0 {
+			cmds = append(cmds, a.setToast(
+				fmt.Sprintf("⚠ Partial kill: %d succeeded, %d failed (%v)", succeeded, failed, firstErr),
+				toastWarning,
+			))
 		} else if len(msg.targets) == 1 {
 			t := msg.targets[0]
 			extra := ""
@@ -395,7 +406,14 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		nextTheme := themes[a.themeIdx]
 		a.styles = NewStyles(nextTheme)
 		a.spinner.Style = lipgloss.NewStyle().Foreground(nextTheme.Accent)
-		return a, a.setToast("Theme: "+nextTheme.Name, toastInfo)
+		a.cfg.Theme = nextTheme.Name
+		toastMsg := "Theme: " + nextTheme.Name
+		if a.saveConfig != nil {
+			if err := a.saveConfig(a.cfg); err != nil {
+				toastMsg = fmt.Sprintf("Theme: %s (save failed)", nextTheme.Name)
+			}
+		}
+		return a, a.setToast(toastMsg, toastInfo)
 
 	case key.Matches(msg, a.keys.Kill):
 		return a, a.triggerKill(process.ModeGraceful)
@@ -486,6 +504,21 @@ func (a *App) currentKey() string {
 	return ""
 }
 
+func (a *App) pruneSelected() {
+	if len(a.selected) == 0 {
+		return
+	}
+	liveKeys := make(map[string]struct{}, len(a.entries))
+	for _, e := range a.entries {
+		liveKeys[e.Key()] = struct{}{}
+	}
+	for k := range a.selected {
+		if _, ok := liveKeys[k]; !ok {
+			delete(a.selected, k)
+		}
+	}
+}
+
 func (a *App) rebuildFiltered(preserveKey string) {
 	a.filtered = FilterAndSort(a.entries, a.search.Value(), a.sortField)
 	if preserveKey != "" {
@@ -556,9 +589,18 @@ func (a *App) View() string {
 		return "Terminal too narrow for PortKill (min 45 cols)."
 	}
 
-	innerW := a.width - 4
-	if innerW < 76 {
-		innerW = 76
+	termW := a.width
+	if termW <= 0 {
+		termW = 80
+	}
+	// Frame has 2 border cols + 2 padding cols = 4 horizontal chrome cols.
+	innerW := termW - 4
+
+	if a.mode == modeConfirm && a.confirm != nil {
+		return a.renderConfirmScreen(termW)
+	}
+	if a.mode == modeHelp {
+		return a.renderHelpScreen(termW)
 	}
 
 	var sections []string
@@ -572,14 +614,7 @@ func (a *App) View() string {
 
 	mainBox := a.styles.Frame.Width(innerW + 2).Render(strings.Join(sections, "\n"))
 
-	if a.mode == modeConfirm && a.confirm != nil {
-		return a.renderConfirmScreen(innerW)
-	}
-	if a.mode == modeHelp {
-		return a.renderHelpScreen(innerW)
-	}
-
-	footer := a.renderFooter(innerW + 2)
+	footer := a.renderFooter(termW)
 	return mainBox + "\n" + footer
 }
 
@@ -591,8 +626,6 @@ func (a *App) renderHeader(width int) string {
 		spin = a.spinner.View()
 	}
 
-	countPill := a.styles.Pill.Render(fmt.Sprintf("%d/%d ports", len(a.filtered), len(a.entries)))
-
 	listenPill := a.styles.PillActive.Render("LISTEN")
 	if a.includeAll {
 		listenPill = a.styles.Pill.
@@ -602,20 +635,51 @@ func (a *App) renderHeader(width int) string {
 			Render("ALL")
 	}
 
-	sortPill := a.styles.Pill.Render(a.sortField.Label())
-	themePill := a.styles.Pill.Render(a.styles.Theme.Name)
+	left := title
+	right := fmt.Sprintf("%s %s", spin, listenPill)
 
-	selPill := ""
-	if len(a.selected) > 0 {
-		selPill = " " + a.styles.Pill.
-			Foreground(a.styles.Theme.Bg).
-			Background(a.styles.Theme.Magenta).
-			Bold(true).
-			Render(fmt.Sprintf("%d selected", len(a.selected)))
+	fits := func(l, r string) bool {
+		return lipgloss.Width(l)+1+lipgloss.Width(r) <= width
 	}
 
-	left := title + " " + countPill + selPill
-	right := fmt.Sprintf("%s %s %s %s", spin, listenPill, sortPill, themePill)
+	countLong := a.styles.Pill.Render(fmt.Sprintf("%d/%d ports", len(a.filtered), len(a.entries)))
+	countShort := a.styles.Pill.Render(fmt.Sprintf("%d/%d", len(a.filtered), len(a.entries)))
+
+	if len(a.selected) > 0 {
+		selStyle := a.styles.Pill.
+			Foreground(a.styles.Theme.Bg).
+			Background(a.styles.Theme.Magenta).
+			Bold(true)
+		selLong := selStyle.Render(fmt.Sprintf("%d selected", len(a.selected)))
+		selShort := selStyle.Render(fmt.Sprintf("%d sel", len(a.selected)))
+
+		switch {
+		case fits(left+" "+countLong+" "+selLong, right):
+			left = left + " " + countLong + " " + selLong
+		case fits(left+" "+countShort+" "+selLong, right):
+			left = left + " " + countShort + " " + selLong
+		case fits(left+" "+countShort+" "+selShort, right):
+			left = left + " " + countShort + " " + selShort
+		case fits(left+" "+selShort, right):
+			left = left + " " + selShort
+		}
+	} else {
+		if fits(left+" "+countLong, right) {
+			left = left + " " + countLong
+		} else if fits(left+" "+countShort, right) {
+			left = left + " " + countShort
+		}
+	}
+
+	sortPill := a.styles.Pill.Render(a.sortField.Label())
+	if fits(left, right+" "+sortPill) {
+		right = right + " " + sortPill
+	}
+
+	themePill := a.styles.Pill.Render(a.styles.Theme.Name)
+	if fits(left, right+" "+themePill) {
+		right = right + " " + themePill
+	}
 
 	gap := width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
@@ -625,11 +689,9 @@ func (a *App) renderHeader(width int) string {
 }
 
 func (a *App) renderSearchBar(width int) string {
-	a.search.Width = max(20, width-12)
-	box := a.styles.SearchBox
-	if a.mode == modeSearch {
-		box = a.styles.SearchBoxFocus
-	}
+	// SearchBox has Padding(0, 1) and bottom border only -> content width is width - 2.
+	contentW := max(10, width-2)
+
 	hint := ""
 	if a.mode != modeSearch && a.search.Value() == "" {
 		hint = a.styles.Muted.Render("press / to filter")
@@ -637,56 +699,184 @@ func (a *App) renderSearchBar(width int) string {
 		hint = a.styles.Muted.Render("enter apply • esc clear")
 	}
 
-	inputView := a.search.View()
-	gap := width - lipgloss.Width(inputView) - lipgloss.Width(hint) - 2
-	if gap < 1 {
-		gap = 1
+	promptW := lipgloss.Width(a.search.Prompt)
+	hintW := lipgloss.Width(hint)
+	if hint != "" && contentW-promptW-hintW-3 < 16 {
+		hint = ""
+		hintW = 0
 	}
-	return box.Width(width).Render(inputView + strings.Repeat(" ", gap) + hint)
+
+	inputBudget := contentW - promptW - 2
+	if hintW > 0 {
+		inputBudget -= hintW + 1
+	}
+	if inputBudget < 8 {
+		inputBudget = 8
+	}
+	a.search.Width = inputBudget
+
+	box := a.styles.SearchBox
+	if a.mode == modeSearch {
+		box = a.styles.SearchBoxFocus
+	}
+
+	inputView := a.search.View()
+	if hint != "" {
+		gap := contentW - lipgloss.Width(inputView) - hintW
+		if gap >= 1 {
+			return box.Width(width).Render(inputView + strings.Repeat(" ", gap) + hint)
+		}
+	}
+	return box.Width(width).Render(inputView)
+}
+
+type tableLayout struct {
+	prefixW     int
+	portW       int
+	protoW      int
+	pidW        int
+	procW       int
+	memW        int
+	cpuW        int
+	upW         int
+	tagAddrW    int
+	showProto   bool
+	showMem     bool
+	showCPU     bool
+	showUptime  bool
+	showService bool
+}
+
+func computeTableLayout(contentW int, hasSel bool) tableLayout {
+	prefixW := 2
+	if hasSel {
+		prefixW = 4
+	}
+
+	switch {
+	case contentW >= 94:
+		l := tableLayout{
+			prefixW:     prefixW,
+			portW:       9,
+			protoW:      6,
+			pidW:        8,
+			procW:       18,
+			memW:        9,
+			cpuW:        7,
+			upW:         8,
+			showProto:   true,
+			showMem:     true,
+			showCPU:     true,
+			showUptime:  true,
+			showService: true,
+		}
+		fixed := l.prefixW + l.portW + l.protoW + l.pidW + l.procW + l.memW + l.cpuW + l.upW + 8
+		l.tagAddrW = max(10, contentW-fixed)
+		return l
+
+	case contentW >= 80:
+		l := tableLayout{
+			prefixW:     prefixW,
+			portW:       8,
+			protoW:      5,
+			pidW:        7,
+			procW:       14,
+			memW:        8,
+			cpuW:        6,
+			upW:         7,
+			showProto:   true,
+			showMem:     true,
+			showCPU:     true,
+			showUptime:  true,
+			showService: true,
+		}
+		fixed := l.prefixW + l.portW + l.protoW + l.pidW + l.procW + l.memW + l.cpuW + l.upW + 8
+		l.tagAddrW = max(10, contentW-fixed)
+		return l
+
+	case contentW >= 62:
+		l := tableLayout{
+			prefixW:     prefixW,
+			portW:       8,
+			protoW:      5,
+			pidW:        7,
+			procW:       14,
+			memW:        8,
+			showProto:   true,
+			showMem:     true,
+			showService: true,
+		}
+		fixed := l.prefixW + l.portW + l.protoW + l.pidW + l.procW + l.memW + 6
+		l.tagAddrW = max(10, contentW-fixed)
+		return l
+
+	case contentW >= 48:
+		l := tableLayout{
+			prefixW:     prefixW,
+			portW:       8,
+			pidW:        7,
+			procW:       13,
+			showService: true,
+		}
+		fixed := l.prefixW + l.portW + l.pidW + l.procW + 4
+		l.tagAddrW = max(10, contentW-fixed)
+		return l
+
+	default:
+		// Compact narrow split (down to 45 terminal cols -> contentW 39).
+		l := tableLayout{
+			prefixW: prefixW,
+			portW:   8,
+			pidW:    7,
+		}
+		fixed := l.prefixW + l.portW + l.pidW + 3
+		l.procW = max(8, contentW-fixed)
+		return l
+	}
 }
 
 func (a *App) renderTable(width int) string {
-	// Dynamic column widths
+	// TableHeader / Row / RowSelected have Padding(0, 1) -> inner content width is width - 2.
+	contentW := max(20, width-2)
 	hasSel := len(a.selected) > 0
-	selW := 0
-	if hasSel {
-		selW = 4
-	}
-	portW := 9
-	protoW := 6
-	pidW := 8
-	memW := 9
-	cpuW := 7
-	upW := 8
-	procW := 18
-	tagAddrW := width - (2 + selW + portW + protoW + pidW + procW + memW + cpuW + upW + 8)
-	if tagAddrW < 14 {
-		procW = 14
-		tagAddrW = max(10, width-(2+selW+portW+protoW+pidW+procW+memW+cpuW+upW+8))
-	}
+	layout := computeTableLayout(contentW, hasSel)
 
 	var b strings.Builder
 
-	headerCols := []string{
-		"  ",
-		PadRight("PORT", portW),
-		PadRight("PROTO", protoW),
-		PadRight("PID", pidW),
-		PadRight("PROCESS", procW),
-		PadRight("MEM", memW),
-		PadRight("CPU", cpuW),
-		PadRight("UPTIME", upW),
-		PadRight("SERVICE / ADDR", tagAddrW),
-	}
+	headerPrefix := "  "
 	if hasSel {
-		headerCols[0] = "SEL "
+		headerPrefix = "SEL "
+	}
+	headerCols := []string{
+		headerPrefix,
+		PadRight("PORT", layout.portW),
+	}
+	if layout.showProto {
+		headerCols = append(headerCols, PadRight("PROTO", layout.protoW))
+	}
+	headerCols = append(headerCols,
+		PadRight("PID", layout.pidW),
+		PadRight("PROCESS", layout.procW),
+	)
+	if layout.showMem {
+		headerCols = append(headerCols, PadRight("MEM", layout.memW))
+	}
+	if layout.showCPU {
+		headerCols = append(headerCols, PadRight("CPU", layout.cpuW))
+	}
+	if layout.showUptime {
+		headerCols = append(headerCols, PadRight("UPTIME", layout.upW))
+	}
+	if layout.showService {
+		headerCols = append(headerCols, PadRight("SERVICE / ADDR", layout.tagAddrW))
 	}
 	b.WriteString(a.styles.TableHeader.Width(width).Render(strings.Join(headerCols, " ")))
 	b.WriteString("\n")
 
 	vis := a.visibleRows()
 	if len(a.filtered) == 0 {
-		empty := a.styles.Muted.Render("  No matching ports found. Press 'l' to toggle ALL connections or 'r' to refresh.")
+		emptyMsg := Truncate("No matching ports found. Press 'l' to toggle ALL connections or 'r' to refresh.", max(10, contentW-2))
+		empty := a.styles.Muted.Render("  " + emptyMsg)
 		b.WriteString(empty)
 		for i := 1; i < vis; i++ {
 			b.WriteString("\n")
@@ -721,34 +911,47 @@ func (a *App) renderTable(width int) string {
 			portStr = "🔒" + fmt.Sprintf(":%d", e.Port)
 		}
 
-		cpuStr := fmt.Sprintf("%.1f%%", e.CPUPercent)
-		memStr := FormatBytes(e.MemoryRSS)
-		upStr := FormatUptime(e.Uptime)
-
-		addr := e.LocalAddr
-		if !e.IsListening() && e.Status != "" {
-			addr = fmt.Sprintf("%s (%s)", e.LocalAddr, e.Status)
-		}
-
-		badge := a.styles.CategoryBadge(e.Category, e.Tag)
-		servicePart := Truncate(addr, tagAddrW)
-		if badge != "" {
-			rem := max(4, tagAddrW-lipgloss.Width(badge)-1)
-			servicePart = badge + " " + a.styles.Muted.Render(Truncate(addr, rem))
-		}
-
-		rowText := strings.Join([]string{
+		rowCols := []string{
 			prefix,
-			PadRight(portStr, portW),
-			PadRight(string(e.Protocol), protoW),
-			PadRight(fmt.Sprintf("%d", e.PID), pidW),
-			PadRight(e.ProcessName, procW),
-			PadRight(memStr, memW),
-			PadRight(cpuStr, cpuW),
-			PadRight(upStr, upW),
-			servicePart,
-		}, " ")
+			PadRight(portStr, layout.portW),
+		}
+		if layout.showProto {
+			rowCols = append(rowCols, PadRight(string(e.Protocol), layout.protoW))
+		}
+		rowCols = append(rowCols,
+			PadRight(fmt.Sprintf("%d", e.PID), layout.pidW),
+			PadRight(e.ProcessName, layout.procW),
+		)
+		if layout.showMem {
+			rowCols = append(rowCols, PadRight(FormatBytes(e.MemoryRSS), layout.memW))
+		}
+		if layout.showCPU {
+			rowCols = append(rowCols, PadRight(fmt.Sprintf("%.1f%%", e.CPUPercent), layout.cpuW))
+		}
+		if layout.showUptime {
+			rowCols = append(rowCols, PadRight(FormatUptime(e.Uptime), layout.upW))
+		}
+		if layout.showService {
+			addr := e.LocalAddr
+			if !e.IsListening() && e.Status != "" {
+				addr = fmt.Sprintf("%s (%s)", e.LocalAddr, e.Status)
+			}
 
+			badge := a.styles.CategoryBadgeMax(e.Category, e.Tag, layout.tagAddrW)
+			servicePart := Truncate(addr, layout.tagAddrW)
+			if badge != "" {
+				badgeW := lipgloss.Width(badge)
+				rem := layout.tagAddrW - badgeW - 1
+				if rem >= 3 {
+					servicePart = badge + " " + a.styles.Muted.Render(Truncate(addr, rem))
+				} else {
+					servicePart = badge
+				}
+			}
+			rowCols = append(rowCols, servicePart)
+		}
+
+		rowText := strings.Join(rowCols, " ")
 		if isCur {
 			b.WriteString(a.styles.RowSelected.Width(width).Render(rowText))
 		} else {
@@ -769,16 +972,36 @@ func (a *App) renderTable(width int) string {
 }
 
 func (a *App) renderInspector(width int) string {
+	// InspectorBox has RoundedBorder (2 cols) + Padding(0, 1) (2 cols).
+	// Width(boxW) excludes the border, so boxW = width - 2 yields total outer width == width.
+	boxW := max(10, width-2)
+	contentW := max(8, boxW-2)
+
 	e, ok := a.currentEntry()
 	if !ok {
-		return a.styles.InspectorBox.Width(width).Render(
-			a.styles.InspectorTitle.Render("Inspector") + "  " + a.styles.Muted.Render("No process selected"),
+		if contentW >= 30 {
+			return a.styles.InspectorBox.Width(boxW).Render(
+				a.styles.InspectorTitle.Render("Inspector") + "  " + a.styles.Muted.Render("No process selected"),
+			)
+		}
+		return a.styles.InspectorBox.Width(boxW).Render(
+			a.styles.InspectorTitle.Render(Truncate("Inspector — none", contentW)),
 		)
 	}
 
-	title := a.styles.InspectorTitle.Render(fmt.Sprintf("Inspector • :%d (%s PID %d)", e.Port, e.ProcessName, e.PID))
+	titlePlain := fmt.Sprintf("Inspector • :%d (%s PID %d)", e.Port, e.ProcessName, e.PID)
+	var title string
 	if e.IsSystem && e.SystemReason != "" {
-		title += "  " + lipgloss.NewStyle().Foreground(a.styles.Theme.Red).Bold(true).Render("🔒 "+e.SystemReason)
+		sysPlain := "🔒 " + e.SystemReason
+		sysW := lipgloss.Width(sysPlain)
+		if contentW-sysW-2 >= 18 {
+			title = a.styles.InspectorTitle.Render(Truncate(titlePlain, contentW-sysW-2)) +
+				"  " + lipgloss.NewStyle().Foreground(a.styles.Theme.Red).Bold(true).Render(sysPlain)
+		} else {
+			title = a.styles.InspectorTitle.Render(Truncate(titlePlain+" "+sysPlain, contentW))
+		}
+	} else {
+		title = a.styles.InspectorTitle.Render(Truncate(titlePlain, contentW))
 	}
 
 	cmdText := e.Cmdline
@@ -803,7 +1026,7 @@ func (a *App) renderInspector(width int) string {
 
 	metaLine := fmt.Sprintf(
 		"CWD: %s  │  Parent: %s  │  Children: %d  │  Addr: %s:%d (%s)",
-		Truncate(cwd, max(18, width/3)),
+		Truncate(cwd, max(12, contentW/3)),
 		Truncate(parent, 22),
 		e.ChildrenCount,
 		e.LocalAddr,
@@ -813,33 +1036,43 @@ func (a *App) renderInspector(width int) string {
 
 	content := strings.Join([]string{
 		title,
-		a.styles.Muted.Render("Cmd: ") + Truncate(cmdText, max(30, width-8)),
-		a.styles.Muted.Render(Truncate(metaLine, max(30, width-4))),
+		a.styles.Muted.Render("Cmd: ") + Truncate(cmdText, max(4, contentW-5)),
+		a.styles.Muted.Render(Truncate(metaLine, contentW)),
 	}, "\n")
 
-	return a.styles.InspectorBox.Width(width).Render(content)
+	return a.styles.InspectorBox.Width(boxW).Render(content)
 }
 
 func (a *App) renderFooter(width int) string {
+	avail := width - 1
+	if avail < 1 {
+		avail = 1
+	}
+
 	var toast string
 	if a.toastText != "" {
+		toastPlain := Truncate(a.toastText, avail)
 		switch a.toastLevel {
 		case toastSuccess:
-			toast = a.styles.ToastSuccess.Render(a.toastText)
+			toast = a.styles.ToastSuccess.Render(toastPlain)
+		case toastWarning:
+			toast = a.styles.ToastWarning.Render(toastPlain)
 		case toastError:
-			toast = a.styles.ToastError.Render(a.toastText)
+			toast = a.styles.ToastError.Render(toastPlain)
 		default:
-			toast = a.styles.ToastInfo.Render(a.toastText)
+			toast = a.styles.ToastInfo.Render(toastPlain)
 		}
 	}
 
-	help := a.styles.HelpBar.Render(
+	helpPlain := Truncate(
 		"↑/k ↓/j move • / filter • x kill • X tree-kill • space select • l listen/all • s sort • tab details • t theme • ? help • q quit",
+		avail,
 	)
+	help := a.styles.HelpBar.Render(helpPlain)
 	if toast != "" {
-		return " " + toast + "\n " + Truncate(help, width)
+		return " " + toast + "\n " + help
 	}
-	return " " + Truncate(help, width)
+	return " " + help
 }
 
 func (a *App) renderConfirmScreen(width int) string {
@@ -849,6 +1082,7 @@ func (a *App) renderConfirmScreen(width int) string {
 		action = "Tree-Kill (with child processes)"
 	}
 
+	boxW := min(max(36, width-4), 76)
 	lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(a.styles.Theme.Red).Render("⚠ Confirmation Required: "+action))
 	lines = append(lines, "")
 	for _, r := range a.confirm.reasons {
@@ -857,11 +1091,12 @@ func (a *App) renderConfirmScreen(width int) string {
 	lines = append(lines, "")
 	lines = append(lines, a.styles.Muted.Render("Press [y] or [Enter] to confirm, [n] or [Esc] to cancel."))
 
-	box := a.styles.ConfirmBox.Width(min(width, 76)).Render(strings.Join(lines, "\n"))
-	return lipgloss.Place(max(width, 80), max(a.height, 18), lipgloss.Center, lipgloss.Center, box)
+	box := a.styles.ConfirmBox.Width(boxW).Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(width, max(a.height, 18), lipgloss.Center, lipgloss.Center, box)
 }
 
 func (a *App) renderHelpScreen(width int) string {
+	boxW := min(max(36, width-4), 76)
 	helpLines := []string{
 		a.styles.TitleBadge.Render("PORTKILL — KEYBINDINGS"),
 		"",
@@ -882,6 +1117,6 @@ func (a *App) renderHelpScreen(width int) string {
 		a.styles.Muted.Render("Note: Dev processes kill immediately; system/batch actions ask confirmation."),
 		a.styles.Muted.Render("Press ?, esc, or q to close help."),
 	}
-	box := a.styles.HelpModal.Width(min(width, 76)).Render(strings.Join(helpLines, "\n"))
-	return lipgloss.Place(max(width, 80), max(a.height, 22), lipgloss.Center, lipgloss.Center, box)
+	box := a.styles.HelpModal.Width(boxW).Render(strings.Join(helpLines, "\n"))
+	return lipgloss.Place(width, max(a.height, 22), lipgloss.Center, lipgloss.Center, box)
 }

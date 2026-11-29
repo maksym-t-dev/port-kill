@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"portkill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -112,6 +112,7 @@ type Styles struct {
 	InspectorTitle lipgloss.Style
 	ConfirmBox     lipgloss.Style
 	ToastSuccess   lipgloss.Style
+	ToastWarning   lipgloss.Style
 	ToastError     lipgloss.Style
 	ToastInfo      lipgloss.Style
 	HelpBar        lipgloss.Style
@@ -175,6 +176,9 @@ func NewStyles(theme Theme) Styles {
 		ToastSuccess: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(theme.Green),
+		ToastWarning: lipgloss.NewStyle().
+			Bold(true).
+			Foreground(theme.Yellow),
 		ToastError: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(theme.Red),
@@ -192,24 +196,34 @@ func NewStyles(theme Theme) Styles {
 	}
 }
 
+func (s Styles) categoryColor(cat ports.Category) lipgloss.Color {
+	switch cat {
+	case ports.CategoryWeb:
+		return s.Theme.Cyan
+	case ports.CategoryDB:
+		return s.Theme.Magenta
+	case ports.CategoryRuntime:
+		return s.Theme.Green
+	case ports.CategoryContainer:
+		return s.Theme.Accent
+	case ports.CategorySystem:
+		return s.Theme.Red
+	default:
+		return s.Theme.Muted
+	}
+}
+
 func (s Styles) CategoryBadge(cat ports.Category, tag string) string {
 	if tag == "" {
 		return ""
 	}
-	var fg lipgloss.Color
-	switch cat {
-	case ports.CategoryWeb:
-		fg = s.Theme.Cyan
-	case ports.CategoryDB:
-		fg = s.Theme.Magenta
-	case ports.CategoryRuntime:
-		fg = s.Theme.Green
-	case ports.CategoryContainer:
-		fg = s.Theme.Accent
-	case ports.CategorySystem:
-		fg = s.Theme.Red
-	default:
-		fg = s.Theme.Muted
+	return lipgloss.NewStyle().Foreground(s.categoryColor(cat)).Bold(true).Render("[" + tag + "]")
+}
+
+func (s Styles) CategoryBadgeMax(cat ports.Category, tag string, maxWidth int) string {
+	if tag == "" || maxWidth <= 0 {
+		return ""
 	}
-	return lipgloss.NewStyle().Foreground(fg).Bold(true).Render("[" + tag + "]")
+	label := Truncate("["+tag+"]", maxWidth)
+	return lipgloss.NewStyle().Foreground(s.categoryColor(cat)).Bold(true).Render(label)
 }

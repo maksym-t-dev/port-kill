@@ -529,6 +529,19 @@ select:focus-visible {
   border-color: var(--red);
 }
 
+.pk-btn-kill.is-armed {
+  background: var(--red);
+  color: var(--on-accent);
+  border-color: var(--red);
+}
+
+.pk-btn-kill.is-armed:hover:not(:disabled) {
+  background: var(--red);
+  color: var(--on-accent);
+  border-color: var(--red);
+  filter: brightness(1.08);
+}
+
 .pk-btn-tree {
   background: var(--surface-alt);
   color: var(--muted);
@@ -546,6 +559,20 @@ select:focus-visible {
   background: var(--orange-soft);
   color: var(--orange);
   border-color: rgba(255, 158, 100, 0.35);
+}
+
+.pk-btn-tree.is-armed {
+  opacity: 1;
+  background: var(--orange);
+  color: var(--on-accent);
+  border-color: var(--orange);
+}
+
+.pk-btn-tree.is-armed:hover:not(:disabled) {
+  background: var(--orange);
+  color: var(--on-accent);
+  border-color: var(--orange);
+  filter: brightness(1.08);
 }
 
 .pk-btn-kill:disabled,

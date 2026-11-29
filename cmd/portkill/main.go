@@ -4,11 +4,11 @@ import (
 	"context"
 	"os"
 
-	"portkill/internal/cli"
-	"portkill/internal/config"
-	"portkill/internal/ports"
-	"portkill/internal/process"
-	"portkill/internal/tui"
+	"github.com/maksym-t-dev/port-kill/internal/cli"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/tui"
 
 	tea "github.com/charmbracelet/bubbletea"
 )

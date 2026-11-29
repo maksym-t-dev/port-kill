@@ -10,17 +10,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
+	"unsafe"
 
-	"portkill/internal/bridge"
-	"portkill/internal/config"
-	"portkill/internal/desktop"
-	"portkill/internal/ports"
-	"portkill/internal/process"
-	"portkill/internal/tray"
+	"github.com/maksym-t-dev/port-kill/internal/bridge"
+	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/desktop"
+	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/tray"
 
 	"golang.org/x/sys/windows"
 )
+
+const defaultHotkey = "Ctrl+Alt+Shift+P"
 
 func main() {
 	lock, acquired, err := desktop.AcquireSingleInstance()
@@ -28,6 +30,7 @@ func main() {
 		log.Fatalf("acquire single-instance lock: %v", err)
 	}
 	if !acquired {
+		desktop.NotifyExistingInstance()
 		return
 	}
 	defer lock.Release()
@@ -78,9 +81,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize desktop popover: %v", err)
 	}
+	defer popover.Destroy()
 
 	if err := popover.ApplyHotkey(cfg.Hotkey); err != nil {
-		log.Printf("warning: failed to register hotkey %q: %v", cfg.Hotkey, err)
+		log.Printf("warning: failed to register hotkey %q (default is %q): %v", cfg.Hotkey, defaultHotkey, err)
 	}
 
 	tr = tray.New(tray.Callbacks{
@@ -98,7 +102,9 @@ func main() {
 			popover.Quit()
 		},
 	})
-	tr.Start()
+	if err := tr.Start(); err != nil {
+		log.Printf("warning: failed to start system tray: %v", err)
+	}
 	defer tr.Quit()
 
 	// Seed the tray tooltip with the current active dev port count.
@@ -115,28 +121,61 @@ func openTerminalTUI() error {
 		return err
 	}
 
-	var cmd *exec.Cmd
-	if wtPath, err := exec.LookPath("wt.exe"); err == nil {
-		cmd = exec.Command(wtPath, "--title", "PortKill", portkillExe)
-	} else if pwshPath, err := exec.LookPath("pwsh.exe"); err == nil {
-		escaped := strings.ReplaceAll(portkillExe, "'", "''")
-		cmd = exec.Command(pwshPath, "-NoLogo", "-Command", "& '"+escaped+"'")
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
-	} else {
-		cmdPath, err := exec.LookPath("cmd.exe")
-		if err != nil {
-			cmdPath = "cmd.exe"
+	// Prefer Windows Terminal when available and the path does not contain ';',
+	// which wt.exe interprets as a subcommand separator.
+	if !strings.Contains(portkillExe, ";") {
+		if wtPath, lookErr := exec.LookPath("wt.exe"); lookErr == nil {
+			cmd := exec.Command(wtPath, "--title", "PortKill", portkillExe)
+			if startErr := cmd.Start(); startErr == nil {
+				go func() {
+					_ = cmd.Wait()
+				}()
+				return nil
+			}
 		}
-		cmd = exec.Command(cmdPath, "/c", portkillExe)
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
 	}
 
-	if err := cmd.Start(); err != nil {
+	// Fall back to direct CreateProcess with CREATE_NEW_CONSOLE (no cmd.exe shell),
+	// safely handling spaces, '&', and special characters in portkillExe while
+	// attaching the new console directly to stdin/stdout/stderr.
+	return launchInNewConsole(portkillExe)
+}
+
+func launchInNewConsole(portkillExe string) error {
+	appName, err := windows.UTF16PtrFromString(portkillExe)
+	if err != nil {
+		return fmt.Errorf("encode executable path: %w", err)
+	}
+	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{portkillExe}))
+	if err != nil {
+		return fmt.Errorf("encode command line: %w", err)
+	}
+	title, err := windows.UTF16PtrFromString("PortKill")
+	if err != nil {
+		return fmt.Errorf("encode console title: %w", err)
+	}
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Title = title
+
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcess(
+		appName,
+		cmdLine,
+		nil,
+		nil,
+		false,
+		windows.CREATE_NEW_CONSOLE,
+		nil,
+		nil,
+		&si,
+		&pi,
+	); err != nil {
 		return fmt.Errorf("launch terminal TUI: %w", err)
 	}
-	go func() {
-		_ = cmd.Wait()
-	}()
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
 	return nil
 }
 

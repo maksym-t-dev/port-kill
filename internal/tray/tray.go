@@ -1,6 +1,9 @@
+//go:build windows
+
 package tray
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -8,6 +11,9 @@ import (
 
 	"fyne.io/systray"
 )
+
+// ErrUnsupportedPlatform is returned when system tray operations are invoked on non-Windows OSes.
+var ErrUnsupportedPlatform = errors.New("system tray is only supported on Windows")
 
 // Callbacks connects system tray interactions to the desktop popover host.
 type Callbacks struct {
@@ -42,11 +48,11 @@ func New(cb Callbacks) *Tray {
 }
 
 // Start launches fyne.io/systray on a dedicated OS-locked goroutine.
-func (t *Tray) Start() {
+func (t *Tray) Start() error {
 	t.mu.Lock()
 	if t.started {
 		t.mu.Unlock()
-		return
+		return nil
 	}
 	t.started = true
 	t.mu.Unlock()
@@ -62,6 +68,7 @@ func (t *Tray) Start() {
 		defer runtime.UnlockOSThread()
 		systray.Run(t.onReady, t.onExit)
 	}()
+	return nil
 }
 
 // Quit stops the system tray event loop. Safe to call multiple times.

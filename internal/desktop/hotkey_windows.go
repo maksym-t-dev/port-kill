@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	// DefaultHotkey is the default global hotkey used to toggle the PortKill popover.
+	DefaultHotkey = "Ctrl+Alt+Shift+P"
+
 	modAlt      uint32 = 0x0001
 	modControl  uint32 = 0x0002
 	modShift    uint32 = 0x0004
@@ -82,7 +85,7 @@ var namedVirtualKeys = map[string]struct {
 	"]":         {vk: 0xDD, label: "]"},
 }
 
-// ParseHotkey parses a hotkey string such as "Ctrl+Shift+P" or "none".
+// ParseHotkey parses a hotkey string such as "Ctrl+Alt+Shift+P" or "none".
 // When disabled ("", "none", "off", "disabled"), enabled is false and err is nil.
 func ParseHotkey(raw string) (spec HotkeySpec, enabled bool, err error) {
 	trimmed := strings.TrimSpace(raw)

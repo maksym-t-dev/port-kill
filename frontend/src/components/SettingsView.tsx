@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type { SettingsDTO, ThemeName } from "../types";
+import { isHotkeyDisabled } from "../utils/hotkey";
 import { InfoIcon } from "./Icons";
 
 interface SettingsViewProps {
@@ -10,7 +11,7 @@ interface SettingsViewProps {
 }
 
 const HOTKEY_PRESETS: Array<{ label: string; value: string }> = [
-  { label: "Ctrl+Shift+P", value: "Ctrl+Shift+P" },
+  { label: "Ctrl+Alt+Shift+P", value: "Ctrl+Alt+Shift+P" },
   { label: "Ctrl+Alt+P", value: "Ctrl+Alt+P" },
   { label: "Alt+Shift+P", value: "Alt+Shift+P" },
   { label: "None / Disabled", value: "" },
@@ -40,10 +41,7 @@ const THEMES: Array<{
 
 const INTERVAL_OPTIONS = [1000, 1500, 3000, 5000];
 
-const isPresetDisabled = (hotkey: string) => {
-  const normalized = hotkey.trim().toLowerCase();
-  return normalized === "" || normalized === "none" || normalized === "disabled";
-};
+const isPresetDisabled = isHotkeyDisabled;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
@@ -82,7 +80,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="pk-setting-title">
           <span>Global Hotkey</span>
           <span className="pk-ins-label mono">
-            {isPresetDisabled(draft.hotkey) ? "Disabled" : draft.hotkey}
+            {isPresetDisabled(draft.hotkey) ? "Disabled" : draft.hotkey.trim()}
           </span>
         </div>
         <p className="pk-setting-desc">
@@ -94,7 +92,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             const selected =
               preset.value === ""
                 ? isPresetDisabled(draft.hotkey)
-                : draft.hotkey.toLowerCase() === preset.value.toLowerCase();
+                : draft.hotkey.trim().toLowerCase() === preset.value.toLowerCase();
             return (
               <button
                 key={preset.label}
@@ -113,7 +111,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           className="pk-input mono"
           value={draft.hotkey}
           onChange={(e) => setDraft((prev) => ({ ...prev, hotkey: e.target.value }))}
-          placeholder="Custom shortcut (e.g. Ctrl+Shift+P or empty to disable)"
+          placeholder="Custom shortcut (e.g. Ctrl+Alt+Shift+P or empty to disable)"
           aria-label="Custom global hotkey"
           spellCheck={false}
         />

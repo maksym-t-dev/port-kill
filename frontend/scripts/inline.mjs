@@ -24,4 +24,6 @@ html = html.replace(/<script\b([^>]*)><\/script>/gi, (match, attrs) => {
 });
 
 fs.writeFileSync(indexPath, html, "utf8");
+fs.rmSync(path.join(distDir, "assets"), { recursive: true, force: true });
+fs.writeFileSync(path.join(distDir, ".gitkeep"), "", "utf8");
 console.log(`Inlined CSS and JS into ${indexPath} (${Buffer.byteLength(html, "utf8")} bytes)`);
