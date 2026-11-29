@@ -263,7 +263,7 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 			Protocol:    ports.ProtoTCP,
 			Status:      "LISTEN",
 			PID:         1300,
-			ProcessName: "svchost.exe",
+			ProcessName: coreSystemProcessName(),
 			// Intentionally false to prove AssessSafety still protects core OS processes.
 			IsSystem: false,
 		},
@@ -279,8 +279,8 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 
 	protectedPIDs := []int32{
 		1200,               // cached IsSystem=true
-		1300,               // svchost.exe caught by AssessSafety
-		4,                  // Windows kernel PID caught by AssessSafety
+		1300,               // core OS process name caught by AssessSafety
+		coreSystemPID(),    // core OS kernel/init PID caught by AssessSafety
 		0,                  // System Idle
 		-5,                 // invalid PID
 		int32(os.Getpid()), // self PID
@@ -352,6 +352,13 @@ func coreSystemProcessName() string {
 		return "svchost.exe"
 	}
 	return "systemd"
+}
+
+func coreSystemPID() int32 {
+	if runtime.GOOS == "windows" {
+		return 4
+	}
+	return 1
 }
 
 func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
@@ -619,15 +626,19 @@ func TestConfigLoad_PreservesNoneAndDefaultsMissingFields(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("AppData", tmpDir)
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+	t.Setenv("HOME", tmpDir)
 
-	cfgDir := filepath.Join(tmpDir, "portkill")
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+	cfgPath, err := config.Path()
+	if err != nil {
+		t.Fatalf("config.Path(): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 		t.Fatalf("mkdir config dir: %v", err)
 	}
 
 	// Legacy config missing hotkey and show_advanced_tab should inherit defaults.
 	legacyJSON := []byte(`{"theme":"catppuccin","refresh_interval_ms":2000}`)
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), legacyJSON, 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, legacyJSON, 0o644); err != nil {
 		t.Fatalf("write legacy config: %v", err)
 	}
 	loaded := config.Load()
@@ -648,7 +659,7 @@ func TestConfigLoad_PreservesNoneAndDefaultsMissingFields(t *testing.T) {
 
 	// Explicit empty string hotkey must also be preserved.
 	raw, _ := json.Marshal(map[string]any{"hotkey": "", "show_advanced_tab": false})
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), raw, 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, raw, 0o644); err != nil {
 		t.Fatalf("write empty hotkey config: %v", err)
 	}
 	emptyLoaded := config.Load()

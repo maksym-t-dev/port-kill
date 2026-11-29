@@ -100,7 +100,10 @@ func killSingle(ctx context.Context, pid int32, force bool) error {
 		}
 	}
 
-	return p.KillWithContext(ctx)
+	if err := p.KillWithContext(ctx); err != nil && !isProcessNotFoundErr(err) {
+		return err
+	}
+	return nil
 }
 
 func killTree(ctx context.Context, rootPID int32) (int, error) {

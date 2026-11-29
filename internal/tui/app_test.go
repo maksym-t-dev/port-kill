@@ -188,6 +188,8 @@ func TestTruncateAndPadRightWideCharacters(t *testing.T) {
 }
 
 func TestRenderFooterANSISafe(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("CLICOLOR_FORCE", "1")
 	r := lipgloss.NewRenderer(io.Discard)
 
