@@ -5,7 +5,9 @@ import {
   isWebViewBridge,
   killPort,
   listPorts,
+  openFolder,
   openTUI,
+  openURL,
   saveSettings,
 } from "./api";
 import { Footer } from "./components/Footer";
@@ -40,6 +42,13 @@ function matchesSearch(item: PortItem, query: string): boolean {
     item.process_name.toLowerCase().includes(q) ||
     (item.tag ? item.tag.toLowerCase().includes(q) : false) ||
     (item.cmdline ? item.cmdline.toLowerCase().includes(q) : false) ||
+    (item.container_name
+      ? item.container_name.toLowerCase().includes(q)
+      : false) ||
+    (item.container_image
+      ? item.container_image.toLowerCase().includes(q)
+      : false) ||
+    (item.container_id ? item.container_id.toLowerCase().includes(q) : false) ||
     item.local_addr.toLowerCase().includes(q)
   );
 }
@@ -343,6 +352,34 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenURL = async (url: string) => {
+    try {
+      const res = await openURL(url);
+      if (res.success) {
+        showToast("info", res.message || `Opening ${url}`);
+      } else {
+        showToast("error", res.error || "Could not open URL");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not open URL";
+      showToast("error", msg);
+    }
+  };
+
+  const handleOpenFolder = async (dir: string) => {
+    try {
+      const res = await openFolder(dir);
+      if (res.success) {
+        showToast("info", res.message || "Opened working directory");
+      } else {
+        showToast("error", res.error || "Could not open folder");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not open folder";
+      showToast("error", msg);
+    }
+  };
+
   return (
     <div className="pk-shell">
       <Header
@@ -368,7 +405,7 @@ export const App: React.FC = () => {
           onChange={setQuery}
           placeholder={
             activeTab === "dev"
-              ? "Filter by :port, process, tag, PID…"
+              ? "Filter by :port, process, container, tag…"
               : "Filter all sockets by port, PID, process…"
           }
         />
@@ -395,6 +432,8 @@ export const App: React.FC = () => {
               setExpandedKey((prev) => (prev === key ? null : key))
             }
             onKill={handleKill}
+            onOpenURL={handleOpenURL}
+            onOpenFolder={handleOpenFolder}
           />
         )}
       </main>

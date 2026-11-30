@@ -39,6 +39,11 @@ export interface PortItem {
   is_system: boolean;
   system_reason?: string;
   read_only: boolean;
+  container_id?: string;
+  container_name?: string;
+  container_image?: string;
+  container_host?: boolean;
+  local_url?: string;
 }
 
 export interface PortListResponse {
@@ -52,6 +57,12 @@ export interface KillResponse {
   success: boolean;
   pid: number;
   killed_count: number;
+  message?: string;
+  error?: string;
+}
+
+export interface ActionResponse {
+  success: boolean;
   message?: string;
   error?: string;
 }
@@ -79,5 +90,7 @@ declare global {
     pkSaveSettings?: (req: SettingsDTO) => Promise<SettingsDTO>;
     pkOpenTUI?: () => Promise<boolean>;
     pkHideWindow?: () => Promise<void>;
+    pkOpenURL?: (url: string) => Promise<ActionResponse>;
+    pkOpenFolder?: (dir: string) => Promise<ActionResponse>;
   }
 }

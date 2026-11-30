@@ -278,6 +278,8 @@ func bindBridge(w webview2.WebView, b *bridge.Bridge) error {
 		{"pkSaveSettings", b.SaveSettings},
 		{"pkOpenTUI", b.OpenTUI},
 		{"pkHideWindow", b.HideWindow},
+		{"pkOpenURL", b.OpenURL},
+		{"pkOpenFolder", b.OpenFolder},
 	}
 	for _, entry := range bindings {
 		if err := w.Bind(entry.name, entry.fn); err != nil {

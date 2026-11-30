@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/opener"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
 
@@ -51,6 +52,11 @@ type PortItem struct {
 	IsSystem        bool    `json:"is_system"`
 	SystemReason    string  `json:"system_reason,omitempty"`
 	ReadOnly        bool    `json:"read_only"`
+	ContainerID     string  `json:"container_id,omitempty"`
+	ContainerName   string  `json:"container_name,omitempty"`
+	ContainerImage  string  `json:"container_image,omitempty"`
+	ContainerHost   bool    `json:"container_host,omitempty"`
+	LocalURL        string  `json:"local_url,omitempty"`
 }
 
 // PortListResponse wraps the scanned port list and counts for the popover UI.
@@ -70,6 +76,13 @@ type KillResponse struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// ActionResponse describes the outcome of a UI quick-action request (opening URL or folder).
+type ActionResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // SettingsDTO represents user settings exchanged with the WebView2 settings view.
 type SettingsDTO struct {
 	Hotkey            string `json:"hotkey"`
@@ -80,7 +93,7 @@ type SettingsDTO struct {
 	HotkeyError       string `json:"hotkey_error,omitempty"`
 }
 
-// HostHooks connects the bridge to desktop host capabilities (tray, hotkey, autostart, TUI).
+// HostHooks connects the bridge to desktop host capabilities (tray, hotkey, autostart, TUI, quick actions).
 type HostHooks struct {
 	GetAutostart      func() (bool, error)
 	SetAutostart      func(enabled bool) error
@@ -89,6 +102,8 @@ type HostHooks struct {
 	HideWindow        func()
 	OnDevCountChanged func(devCount int)
 	SaveConfigFunc    func(cfg config.Config) error
+	OpenURL           func(rawURL string) error
+	OpenFolder        func(dir string) error
 }
 
 // Bridge exposes PortKill backend operations to the WebView2 desktop frontend.
@@ -116,6 +131,12 @@ type processInspector func(ctx context.Context, pid int32) (processInfo, error)
 func New(scanner ports.Scanner, killer process.Killer, cfg config.Config, hooks HostHooks) *Bridge {
 	if hooks.SaveConfigFunc == nil {
 		hooks.SaveConfigFunc = config.Save
+	}
+	if hooks.OpenURL == nil {
+		hooks.OpenURL = opener.OpenURL
+	}
+	if hooks.OpenFolder == nil {
+		hooks.OpenFolder = opener.OpenFolder
 	}
 	return &Bridge{
 		scanner:        scanner,
@@ -404,6 +425,48 @@ func (b *Bridge) HideWindow() {
 	}
 }
 
+// OpenURL validates rawURL as an HTTP(S) URL and opens it via the configured host hook.
+func (b *Bridge) OpenURL(rawURL string) (ActionResponse, error) {
+	validURL, err := opener.ValidateHTTPURL(rawURL)
+	if err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	openFn := b.hooks.OpenURL
+	if openFn == nil {
+		openFn = opener.OpenURL
+	}
+	if err := openFn(validURL); err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	return ActionResponse{
+		Success: true,
+		Message: "Opened " + validURL,
+	}, nil
+}
+
+// OpenFolder validates dir as an existing directory and opens it via the configured host hook.
+func (b *Bridge) OpenFolder(dir string) (ActionResponse, error) {
+	cleanDir, err := opener.ValidateFolder(dir)
+	if err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	openFn := b.hooks.OpenFolder
+	if openFn == nil {
+		openFn = opener.OpenFolder
+	}
+	if err := openFn(cleanDir); err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	return ActionResponse{
+		Success: true,
+		Message: "Opened " + cleanDir,
+	}, nil
+}
+
 func cacheEntryForPID(cache map[int32]ports.PortEntry, entry ports.PortEntry) {
 	if prev, exists := cache[entry.PID]; exists {
 		if prev.IsSystem && !entry.IsSystem {
@@ -490,6 +553,13 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 		uptimeSeconds = int64(e.Uptime.Seconds())
 	}
 
+	var localURL string
+	if e.Protocol == ports.ProtoTCP && e.IsListening() {
+		if u, err := opener.BuildPortURL(e.LocalAddr, e.Port, e.Tag, e.ProcessName, e.Cmdline); err == nil {
+			localURL = u
+		}
+	}
+
 	return PortItem{
 		Key:             e.Key(),
 		Port:            e.Port,
@@ -517,6 +587,11 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 		IsSystem:        e.IsSystem,
 		SystemReason:    e.SystemReason,
 		ReadOnly:        e.IsSystem,
+		ContainerID:     e.ContainerID,
+		ContainerName:   e.ContainerName,
+		ContainerImage:  e.ContainerImage,
+		ContainerHost:   e.ContainerHost,
+		LocalURL:        localURL,
 	}
 }
 

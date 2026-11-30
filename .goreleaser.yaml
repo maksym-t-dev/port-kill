@@ -1,0 +1,59 @@
+version: 2
+
+project_name: portkill
+
+builds:
+  - id: portkill
+    main: ./cmd/portkill
+    binary: portkill
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - "-s -w -X github.com/maksym-t-dev/port-kill/internal/cli.Version={{.Version}}"
+
+  - id: portkill-tray
+    main: ./cmd/portkill-tray
+    binary: portkill-tray
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - "-s -w -H=windowsgui"
+
+archives:
+  - id: default
+    ids:
+      - portkill
+      - portkill-tray
+    formats:
+      - tar.gz
+    name_template: "portkill_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

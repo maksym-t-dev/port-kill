@@ -143,8 +143,8 @@ func TestCLISystemProcessPromptsAndCancels(t *testing.T) {
 }
 
 func TestCLIVersion(t *testing.T) {
-	if Version != "0.2.0" {
-		t.Fatalf("expected Version 0.2.0, got %q", Version)
+	if Version != "0.3.0" {
+		t.Fatalf("expected Version 0.3.0, got %q", Version)
 	}
 	for _, arg := range []string{"version", "-v", "--version"} {
 		out := &bytes.Buffer{}
@@ -159,7 +159,7 @@ func TestCLIVersion(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("arg %q: expected exit 0, got %d", arg, code)
 		}
-		if strings.TrimSpace(out.String()) != "portkill v0.2.0" {
+		if strings.TrimSpace(out.String()) != "portkill v0.3.0" {
 			t.Fatalf("arg %q: unexpected output %q", arg, out.String())
 		}
 	}

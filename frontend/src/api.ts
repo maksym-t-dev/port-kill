@@ -1,4 +1,5 @@
 import type {
+  ActionResponse,
   KillResponse,
   PortItem,
   PortListResponse,
@@ -32,6 +33,7 @@ const MOCK_ITEMS: PortItem[] = [
     is_favorite: true,
     is_system: false,
     read_only: false,
+    local_url: "http://localhost:3000",
   },
   {
     key: "TCP:127.0.0.1:5173:22108",
@@ -58,6 +60,7 @@ const MOCK_ITEMS: PortItem[] = [
     is_favorite: true,
     is_system: false,
     read_only: false,
+    local_url: "http://localhost:5173",
   },
   {
     key: "TCP:127.0.0.1:8080:16740",
@@ -84,6 +87,7 @@ const MOCK_ITEMS: PortItem[] = [
     is_favorite: true,
     is_system: false,
     read_only: false,
+    local_url: "http://localhost:8080",
   },
   {
     key: "TCP:127.0.0.1:5432:7840",
@@ -94,22 +98,26 @@ const MOCK_ITEMS: PortItem[] = [
     status: "LISTEN",
     pid: 7840,
     ppid: 4120,
-    parent_name: "com.docker.backend.exe",
-    process_name: "postgres.exe",
-    cmdline: "postgres -D C:\\Program Files\\PostgreSQL\\16\\data",
-    exe: "C:\\Program Files\\PostgreSQL\\16\\bin\\postgres.exe",
-    cwd: "C:\\Program Files\\PostgreSQL\\16\\data",
+    parent_name: "Docker Desktop.exe",
+    process_name: "com.docker.backend.exe",
+    cmdline: "com.docker.backend.exe --port-forward 127.0.0.1:5432->5432/tcp",
+    exe: "C:\\Program Files\\Docker\\Docker\\resources\\com.docker.backend.exe",
+    cwd: "C:\\Program Files\\Docker\\Docker\\resources",
     cpu_percent: 0.2,
     memory_rss: 88080384,
     memory_formatted: "84 MB",
     uptime_seconds: 14500,
     uptime_formatted: "4h 1m",
     children_count: 4,
-    tag: "Postgres",
-    category: "db",
+    tag: "Docker: postgres-dev",
+    category: "container",
     is_favorite: true,
     is_system: false,
     read_only: false,
+    container_id: "a1b2c3d4e5f6",
+    container_name: "postgres-dev",
+    container_image: "postgres:16-alpine",
+    container_host: true,
   },
   {
     key: "TCP:127.0.0.1:6379:11320",
@@ -299,4 +307,65 @@ export async function hideWindow(): Promise<void> {
   if (window.pkHideWindow) {
     return window.pkHideWindow();
   }
+}
+
+export async function openURL(url: string): Promise<ActionResponse> {
+  if (window.pkOpenURL) {
+    return window.pkOpenURL(url);
+  }
+  if (isWebViewBridge()) {
+    return {
+      success: false,
+      error: "Open URL bridge is unavailable",
+    };
+  }
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return {
+      success: false,
+      error: "URL is empty",
+    };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        success: false,
+        error: `Unsupported URL scheme: ${parsed.protocol}`,
+      };
+    }
+    window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+    return {
+      success: true,
+      message: `Opened ${parsed.toString()}`,
+    };
+  } catch {
+    return {
+      success: false,
+      error: "Invalid URL",
+    };
+  }
+}
+
+export async function openFolder(dir: string): Promise<ActionResponse> {
+  if (window.pkOpenFolder) {
+    return window.pkOpenFolder(dir);
+  }
+  if (isWebViewBridge()) {
+    return {
+      success: false,
+      error: "Open folder bridge is unavailable",
+    };
+  }
+  const trimmed = dir.trim();
+  if (!trimmed) {
+    return {
+      success: false,
+      error: "Folder path is empty",
+    };
+  }
+  return {
+    success: true,
+    message: `Opened ${trimmed}`,
+  };
 }

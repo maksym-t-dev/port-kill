@@ -6,6 +6,7 @@ import (
 
 	"github.com/maksym-t-dev/port-kill/internal/cli"
 	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/docker"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
 	"github.com/maksym-t-dev/port-kill/internal/tui"
@@ -15,7 +16,7 @@ import (
 
 func main() {
 	cfg := config.Load()
-	scanner := ports.NewScanner()
+	scanner := ports.NewScannerWithEnricher(docker.NewClient())
 	killer := process.NewKiller()
 
 	runner := &cli.Runner{

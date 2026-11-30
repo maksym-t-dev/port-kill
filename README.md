@@ -21,16 +21,16 @@
 
 ## Features
 
-- **Quick CLI Mode** — kill processes by port (`portkill 3000`, `portkill 3000 8080`, `portkill :3000`), tree-kill with children (`-t`), force-kill (`-f`), or list active sockets (`portkill ls`, `portkill ls --json`).
-- **Interactive TUI (`portkill`)** — live auto-refresh, live substring filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
-- **Smart Service Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Go`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.) using boundary-aware matching.
+- **Quick CLI Mode** — kill processes by port (`portkill 3000`, `portkill 3000 8080`, `portkill :3000`), tree-kill with children (`-t`), force-kill (`-f`), wait for a port (`portkill wait 3000`), or list active sockets (`portkill ls`, `portkill ls --json`).
+- **Interactive TUI (`portkill`)** — live auto-refresh, live substring filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), quick actions (`o` open URL, `O` open CWD, `y` copy URL, `Y` copy cmdline), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
+- **Smart Service, Docker & Kubernetes Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Go`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.), enriches published Docker ports via the local Docker Engine socket/pipe (`Docker: <container>` with container image/ID, non-blocking cache & backoff), and parses `kubectl port-forward` targets (`k8s: <target> (<ns>)`) without exposing secret flags.
 - **Instant Kill & Tree-Kill** — kill a single process (`x`) or recursively terminate its entire descendant tree (`X` / `-t`) so wrappers like `npm run dev`, `pnpm`, or `concurrently` leave no orphan processes behind.
   - On **macOS / Linux**, standard kill sends graceful `SIGTERM` first and escalates to `SIGKILL` after 600 ms if the process does not exit (`-f` sends `SIGKILL` immediately).
   - On **Windows**, termination uses `TerminateProcess`.
 - **Layered Safety Guardrails**:
-  - **TUI:** core OS/system processes (`🔒`) and multi-select batch kills ask for confirmation (`confirm_on_system`, `confirm_on_batch`); single dev servers terminate immediately.
-  - **CLI:** system processes prompt for confirmation unless `-y` is passed; regular dev ports terminate immediately (including multi-port commands like `portkill 3000 8080`).
-  - **Windows Popover UI:** core OS/system processes are strictly **read-only** (`🔒 Protected OS`) and blocked on the Go backend (including PID reuse checks via `CreateTime`); sensitive dev workloads (databases, containers, IDEs) use 2-step click-to-arm confirmation (`Kill` → `Confirm?`).
+  - **TUI:** core OS/system processes (`🔒`), shared Docker host daemons (`com.docker.backend`, `wslrelay`, etc.), and multi-select batch kills ask for confirmation (`confirm_on_system`, `confirm_on_batch`); single dev servers terminate immediately.
+  - **CLI:** system processes and shared Docker host daemons prompt for confirmation unless `-y` is passed; regular dev ports terminate immediately (including multi-port commands like `portkill 3000 8080`).
+  - **Windows Popover UI:** core OS/system processes are strictly **read-only** (`🔒 Protected OS`) and blocked on the Go backend (including PID reuse checks via `CreateTime`); sensitive dev workloads (databases, containers, shared Docker host daemons, IDEs) use 2-step click-to-arm confirmation (`Kill` → `Confirm?`).
 - **Windows System Tray + Popover (`portkill-tray.exe`)** — runs quietly in the tray with zero local HTTP server (embedded WebView2 + native Go RPC bridge). Open via tray click, re-launching `portkill-tray.exe`, or global hotkey `Ctrl+Alt+Shift+P` (customizable or disableable in Settings).
 
 ---
@@ -47,7 +47,15 @@
 
 ---
 
-### Option 1: Quick Install CLI & TUI (`go install` — Windows, macOS, Linux)
+### Option 1: Prebuilt Release Binaries (Recommended)
+
+Download ready-to-run archives from [**GitHub Releases**](https://github.com/maksym-t-dev/port-kill/releases) (built automatically via GoReleaser):
+- **Windows (`portkill_*_windows_*.zip`)** — includes both `portkill.exe` and `portkill-tray.exe` with the embedded Popover UI bundle pre-built.
+- **macOS / Linux (`portkill_*_*.tar.gz`)** — includes the `portkill` CLI/TUI binary.
+
+---
+
+### Option 2: Quick Install CLI & TUI (`go install` — Windows, macOS, Linux)
 
 ```bash
 go install github.com/maksym-t-dev/port-kill/cmd/portkill@latest
@@ -67,11 +75,11 @@ go install github.com/maksym-t-dev/port-kill/cmd/portkill@latest
 >   ```
 >   *(Restart your terminal after updating `PATH`.)*
 >
-> **Windows Tray note:** Do **not** install `cmd/portkill-tray` via `go install` — the compiled frontend bundle (`frontend/dist/index.html`) is not committed to Git, so `portkill-tray.exe` must be built from source (see below).
+> **Windows Tray note:** Do **not** install `cmd/portkill-tray` via `go install` — the compiled frontend bundle (`frontend/dist/index.html`) is not committed to Git, so install `portkill-tray.exe` from GitHub Releases or build it from source (see below).
 
 ---
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 #### macOS & Linux (CLI + TUI)
 
@@ -137,6 +145,11 @@ portkill -p 3000 -p 8080 -t      # Explicit -p/--port flags combined with kill f
 portkill kill 3000 -f -y         # Force-kill and skip confirmation prompts
 portkill kill 3000 -a            # Also match non-listening sockets on :3000
 
+# Wait for a port to start listening or become free (lightweight TCP probe)
+portkill wait 3000                              # Wait until localhost:3000 is accepting connections (default: 30s)
+portkill wait 3000 --down --timeout 10s         # Wait until :3000 stops listening (exit code 124 on timeout)
+portkill wait -p 5432 --host 127.0.0.1 -i 250ms -q
+
 # List active ports
 portkill ls                      # Table of listening ports
 portkill ls 5173                 # Filter by port, process name, or tag
@@ -145,7 +158,7 @@ portkill ls --json               # Machine-readable JSON output (alias: portkill
 
 # Help & version
 portkill --help
-portkill version                 # Prints: portkill v0.2.0
+portkill version                 # Prints: portkill v0.3.0
 ```
 
 > **Important distinction:** `portkill -p 3000` (without `-t`, `-f`, or `-y`) launches the **TUI** pre-filtered to `3000`. To kill via `-p`, combine it with a kill flag (`portkill -p 3000 -t`) or use `portkill kill -p 3000` / `portkill 3000`.
@@ -164,7 +177,9 @@ portkill version                 # Prints: portkill v0.2.0
 | `c` | Clear multi-select |
 | `l` | Toggle `LISTEN` only vs `ALL` connections |
 | `s` | Cycle sort order (Port / CPU / Memory / PID) |
-| `Tab` / `Enter` | Toggle Process Inspector panel (`Cmdline`, `CWD`, `PPID`, children) |
+| `Tab` / `Enter` | Toggle Process Inspector panel (`Cmdline`, `CWD`, `PPID`, children, Docker container) |
+| `o` / `O` | Open local `http(s)://...` URL in default browser / open process `CWD` folder |
+| `y` / `Y` | Copy local URL / copy command line (OS clipboard with OSC 52 fallback) |
 | `r` | Force immediate refresh |
 | `t` | Cycle theme (`tokyo-night` → `catppuccin` → `nord`) and save to config |
 | `?` | Show full help overlay |
@@ -174,10 +189,10 @@ portkill version                 # Prints: portkill v0.2.0
 
 - **Open / toggle:** click the tray icon, press `Ctrl+Alt+Shift+P`, or re-launch `portkill-tray.exe` (activates the running instance).
 - **Tabs:**
-  - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, and IDEs.
+  - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, shared Docker host daemons, and IDEs.
   - **Advanced** — shows all active sockets with strict read-only protection (`🔒 Protected OS`) for Windows system processes.
   - **Settings** — configure global hotkey, theme, refresh interval, Windows autostart, and Advanced tab visibility.
-- **Popover shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (including `Copy PID`).
+- **Popover inspector & shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (`Container` metadata + quick action buttons: `Open`, `Folder`, `Copy URL`, `Copy Cmd`, `Copy PID`).
 
 ---
 
@@ -209,8 +224,8 @@ Default configuration:
 | `refresh_interval_ms` | TUI & Tray | Auto-refresh interval in milliseconds (minimum clamped to `500`). |
 | `default_listen_only` | TUI | Start TUI showing only listening sockets (`true`) or all connections (`false`). |
 | `theme` | TUI & Tray | `"tokyo-night"`, `"catppuccin"`, or `"nord"`. |
-| `favorite_ports` | TUI & Tray | Ports highlighted with a star (`★`) and prioritized in Dev Ports. |
-| `confirm_on_system` | CLI & TUI | Prompt before terminating system/protected processes. |
+| `favorite_ports` | TUI & Tray | Ports highlighted with a star (`★`). |
+| `confirm_on_system` | CLI & TUI | Prompt before terminating system/protected processes or shared Docker host daemons. |
 | `confirm_on_batch` | TUI | Prompt before terminating multiple rows selected with `Space`. |
 | `hotkey` | Windows Tray | Global shortcut (e.g. `"Ctrl+Alt+Shift+P"`). Set `""`, `"none"`, `"off"`, or `"disabled"` to disable. |
 | `show_advanced_tab` | Windows Tray | Show or hide the `Advanced` diagnostics tab in the Popover UI. |
@@ -222,7 +237,7 @@ Default configuration:
 ## Troubleshooting
 
 - **`portkill: command not found` after `go install`**
-  Make sure `$(go env GOPATH)/bin` is in your `PATH` and restart your shell (see [Option 1](#option-1-quick-install-cli--tui-go-install--windows-macos-linux)).
+  Make sure `$(go env GOPATH)/bin` is in your `PATH` and restart your shell (see [Option 2](#option-2-quick-install-cli--tui-go-install--windows-macos-linux)).
 - **`permission denied` or missing process command lines (`Cmd`)**
   Inspecting or terminating processes owned by other users / elevated services requires elevated privileges: run with `sudo portkill` on macOS/Linux, or **Run as Administrator** on Windows.
 - **Global hotkey conflicts or fails to register (Windows Tray)**

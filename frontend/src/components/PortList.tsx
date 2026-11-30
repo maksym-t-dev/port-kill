@@ -13,6 +13,8 @@ interface PortListProps {
   killingPid: number | null;
   onToggleExpand: (key: string) => void;
   onKill: (item: PortItem, tree: boolean) => void;
+  onOpenURL: (url: string) => Promise<void>;
+  onOpenFolder: (dir: string) => Promise<void>;
 }
 
 export const PortList: React.FC<PortListProps> = ({
@@ -25,6 +27,8 @@ export const PortList: React.FC<PortListProps> = ({
   killingPid,
   onToggleExpand,
   onKill,
+  onOpenURL,
+  onOpenFolder,
 }) => {
   return (
     <div>
@@ -77,6 +81,8 @@ export const PortList: React.FC<PortListProps> = ({
               isKilling={killingPid === item.pid}
               onToggleExpand={onToggleExpand}
               onKill={onKill}
+              onOpenURL={onOpenURL}
+              onOpenFolder={onOpenFolder}
             />
           ))}
         </div>

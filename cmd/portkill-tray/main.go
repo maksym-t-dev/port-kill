@@ -15,6 +15,7 @@ import (
 	"github.com/maksym-t-dev/port-kill/internal/bridge"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/desktop"
+	"github.com/maksym-t-dev/port-kill/internal/docker"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
 	"github.com/maksym-t-dev/port-kill/internal/tray"
@@ -41,7 +42,7 @@ func main() {
 	desktop.EnablePerMonitorDPIAwareness()
 
 	cfg := config.Load()
-	scanner := ports.NewScanner()
+	scanner := ports.NewScannerWithEnricher(docker.NewClient())
 	killer := process.NewKiller()
 
 	var popover *desktop.Popover
