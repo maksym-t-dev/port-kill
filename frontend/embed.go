@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package frontend
 
 import "embed"
@@ -14,6 +18,7 @@ const fallbackIndexHTML = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PortKill</title>
   <style>

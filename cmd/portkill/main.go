@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package main
 
 import (
@@ -6,6 +10,7 @@ import (
 
 	"github.com/maksym-t-dev/port-kill/internal/cli"
 	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/docker"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
 	"github.com/maksym-t-dev/port-kill/internal/tui"
@@ -15,7 +20,7 @@ import (
 
 func main() {
 	cfg := config.Load()
-	scanner := ports.NewScanner()
+	scanner := ports.NewScannerWithEnricher(docker.NewClient())
 	killer := process.NewKiller()
 
 	runner := &cli.Runner{

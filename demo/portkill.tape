@@ -4,48 +4,49 @@
 Output demo/portkill.gif
 
 Set Shell "pwsh"
-Set FontSize 15
-Set Width 1200
-Set Height 720
+Set FontSize 14
+Set Width 960
+Set Height 560
 Set Theme "TokyoNight"
-Set Padding 16
-Set TypingSpeed 45ms
+Set Padding 12
+Set Framerate 15
+Set TypingSpeed 35ms
 
 # Start a temporary local listener on :3000 in the background so the kill demo has a live target.
 Hide
 Type "$demoProc = Start-Process -PassThru -WindowStyle Hidden -FilePath python -ArgumentList '-m','http.server','3000'"
 Enter
-Sleep 1.2s
+Sleep 1s
 Type "Clear-Host"
 Enter
 Show
 
 Type "portkill"
 Enter
-Sleep 1.8s
+Sleep 1.2s
 
 Type "/"
-Sleep 300ms
+Sleep 200ms
 Type "3000"
-Sleep 900ms
+Sleep 500ms
 Enter
-Sleep 1s
+Sleep 600ms
 
 Type "t"
-Sleep 800ms
+Sleep 500ms
 Type "t"
-Sleep 800ms
+Sleep 500ms
 Type "t"
-Sleep 800ms
+Sleep 500ms
 
 Type "s"
-Sleep 800ms
+Sleep 500ms
 
 Type "x"
-Sleep 1.8s
+Sleep 1.2s
 
 Type "q"
-Sleep 500ms
+Sleep 300ms
 
 # Ensure cleanup if the process is still running.
 Hide

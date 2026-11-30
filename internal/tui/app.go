@@ -1,15 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package tui
 
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/opener"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/sanitize"
 
+	"github.com/atotto/clipboard"
+	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -36,6 +46,7 @@ const (
 )
 
 type scanMsg struct {
+	seq     uint64
 	entries []ports.PortEntry
 	err     error
 }
@@ -52,6 +63,11 @@ type clearToastMsg struct {
 	id int
 }
 
+type actionDoneMsg struct {
+	text  string
+	level toastLevel
+}
+
 type confirmPayload struct {
 	targets []ports.PortEntry
 	mode    process.KillMode
@@ -60,13 +76,16 @@ type confirmPayload struct {
 
 // App is the main Bubble Tea model for PortKill.
 type App struct {
-	scanner    ports.Scanner
-	killer     process.Killer
-	cfg        config.Config
-	saveConfig func(config.Config) error
-	keys       KeyMap
-	styles     Styles
-	themeIdx   int
+	scanner       ports.Scanner
+	killer        process.Killer
+	cfg           config.Config
+	saveConfig    func(config.Config) error
+	openURL       func(string) error
+	openFolder    func(string) error
+	copyClipboard func(string) error
+	keys          KeyMap
+	styles        Styles
+	themeIdx      int
 
 	width  int
 	height int
@@ -81,6 +100,7 @@ type App struct {
 	sortField     SortField
 	showInspector bool
 	scanning      bool
+	scanSeq       uint64
 	mode          uiMode
 	confirm       *confirmPayload
 
@@ -114,6 +134,9 @@ func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, ini
 		killer:        killer,
 		cfg:           cfg,
 		saveConfig:    config.Save,
+		openURL:       opener.OpenURL,
+		openFolder:    opener.OpenFolder,
+		copyClipboard: defaultCopyClipboard,
 		keys:          DefaultKeyMap(),
 		styles:        styles,
 		themeIdx:      themeIdx,
@@ -127,6 +150,20 @@ func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, ini
 	}
 }
 
+func defaultCopyClipboard(text string) error {
+	clipErr := clipboard.WriteAll(text)
+	if clipErr == nil {
+		return nil
+	}
+	if !sanitize.IsTerminal(os.Stdout.Fd()) {
+		return clipErr
+	}
+	if _, oscErr := osc52.New(text).Limit(100000).WriteTo(os.Stdout); oscErr != nil {
+		return fmt.Errorf("clipboard: %v; osc52 fallback: %w", clipErr, oscErr)
+	}
+	return nil
+}
+
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
 		a.spinner.Tick,
@@ -136,13 +173,15 @@ func (a *App) Init() tea.Cmd {
 }
 
 func (a *App) scanCmd() tea.Cmd {
+	a.scanSeq++
+	seq := a.scanSeq
 	includeAll := a.includeAll
 	scanner := a.scanner
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		entries, err := scanner.Scan(ctx, ports.ScanOptions{IncludeAll: includeAll})
-		return scanMsg{entries: entries, err: err}
+		return scanMsg{seq: seq, entries: entries, err: err}
 	}
 }
 
@@ -193,6 +232,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(a.scanCmd(), a.tickCmd())
 
 	case scanMsg:
+		if msg.seq != 0 && msg.seq != a.scanSeq {
+			return a, nil
+		}
 		a.scanning = false
 		if msg.err != nil {
 			cmd := a.setToast(fmt.Sprintf("Scan error: %v", msg.err), toastError)
@@ -260,6 +302,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 
+	case actionDoneMsg:
+		return a, a.setToast(msg.text, msg.level)
+
 	case tea.KeyMsg:
 		return a.handleKey(msg)
 	}
@@ -326,7 +371,10 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, cmd
 	}
 
-	// modeNormal
+	return a.handleNormalKey(msg)
+}
+
+func (a *App) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, a.keys.Quit):
 		return a, tea.Quit
@@ -415,6 +463,18 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, a.setToast(toastMsg, toastInfo)
 
+	case key.Matches(msg, a.keys.OpenBrowser):
+		return a, a.triggerOpenBrowser()
+
+	case key.Matches(msg, a.keys.OpenCWD):
+		return a, a.triggerOpenCWD()
+
+	case key.Matches(msg, a.keys.CopyURL):
+		return a, a.triggerCopyURL()
+
+	case key.Matches(msg, a.keys.CopyCmd):
+		return a, a.triggerCopyCmd()
+
 	case key.Matches(msg, a.keys.Kill):
 		return a, a.triggerKill(process.ModeGraceful)
 
@@ -423,6 +483,97 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	return a, nil
+}
+
+func (a *App) currentPortURL(action string) (string, tea.Cmd) {
+	e, ok := a.currentEntry()
+	if !ok {
+		return "", nil
+	}
+	if e.Protocol != ports.ProtoTCP {
+		return "", a.setToast(action+" requires a TCP port", toastWarning)
+	}
+	if !e.IsListening() {
+		return "", a.setToast(action+" requires a listening TCP port", toastWarning)
+	}
+	targetURL, err := opener.BuildPortURL(e.LocalAddr, e.Port, e.Tag, e.ProcessName, e.Cmdline)
+	if err != nil {
+		return "", a.setToast(fmt.Sprintf("%s failed: %v", action, err), toastWarning)
+	}
+	return targetURL, nil
+}
+
+func (a *App) runActionCmd(fn func() error, successText, errPrefix string) tea.Cmd {
+	return func() tea.Msg {
+		if err := fn(); err != nil {
+			return actionDoneMsg{
+				text:  fmt.Sprintf("%s failed: %v", errPrefix, err),
+				level: toastError,
+			}
+		}
+		return actionDoneMsg{
+			text:  successText,
+			level: toastSuccess,
+		}
+	}
+}
+
+func (a *App) copyTextCmd(text, successText, errPrefix string) tea.Cmd {
+	copyFn := a.copyClipboard
+	if copyFn == nil {
+		copyFn = defaultCopyClipboard
+	}
+	return a.runActionCmd(func() error { return copyFn(text) }, successText, errPrefix)
+}
+
+func (a *App) triggerOpenBrowser() tea.Cmd {
+	targetURL, errCmd := a.currentPortURL("Open URL")
+	if targetURL == "" {
+		return errCmd
+	}
+	openFn := a.openURL
+	if openFn == nil {
+		openFn = opener.OpenURL
+	}
+	return a.runActionCmd(func() error { return openFn(targetURL) }, "Opened "+targetURL, "Open URL")
+}
+
+func (a *App) triggerOpenCWD() tea.Cmd {
+	e, ok := a.currentEntry()
+	if !ok {
+		return nil
+	}
+	if strings.TrimSpace(e.Cwd) == "" {
+		return a.setToast("No CWD available for this process", toastWarning)
+	}
+	openFn := a.openFolder
+	if openFn == nil {
+		openFn = opener.OpenFolder
+	}
+	return a.runActionCmd(func() error { return openFn(e.Cwd) }, "Opened "+e.Cwd, "Open CWD")
+}
+
+func (a *App) triggerCopyURL() tea.Cmd {
+	targetURL, errCmd := a.currentPortURL("Copy URL")
+	if targetURL == "" {
+		return errCmd
+	}
+	return a.copyTextCmd(targetURL, "Copied URL: "+targetURL, "Copy URL")
+}
+
+func (a *App) triggerCopyCmd() tea.Cmd {
+	e, ok := a.currentEntry()
+	if !ok {
+		return nil
+	}
+	cmd := strings.TrimSpace(sanitize.Text(sanitize.MaskSecrets(e.Cmdline)))
+	if cmd == "" {
+		cmd = strings.TrimSpace(sanitize.Text(e.Exe))
+	}
+	if cmd == "" {
+		return a.setToast("No command line available", toastWarning)
+	}
+	return a.copyTextCmd(cmd, "Copied command line", "Copy command")
 }
 
 func (a *App) triggerKill(mode process.KillMode) tea.Cmd {
@@ -438,13 +589,18 @@ func (a *App) triggerKill(mode process.KillMode) tea.Cmd {
 		reasons = append(reasons, fmt.Sprintf("batch kill %d selected entries", len(targets)))
 	}
 	for _, t := range targets {
-		if t.IsSystem && a.cfg.ConfirmOnSystem {
+		if (t.IsSystem || t.ContainerHost) && a.cfg.ConfirmOnSystem {
 			needsConfirm = true
-			reason := t.SystemReason
-			if reason == "" {
-				reason = "Protected system process"
+			procName := sanitize.Text(t.ProcessName)
+			if t.IsSystem {
+				reason := sanitize.Text(t.SystemReason)
+				if reason == "" {
+					reason = "Protected system process"
+				}
+				reasons = append(reasons, fmt.Sprintf("%s (PID %d): %s", procName, t.PID, reason))
+			} else if t.ContainerHost {
+				reasons = append(reasons, fmt.Sprintf(":%d %s (PID %d): Docker host daemon — killing stops all running containers", t.Port, procName, t.PID))
 			}
-			reasons = append(reasons, fmt.Sprintf("%s (PID %d): %s", t.ProcessName, t.PID, reason))
 		}
 	}
 
@@ -483,7 +639,7 @@ func (a *App) collectTargets() []ports.PortEntry {
 func (a *App) setToast(text string, level toastLevel) tea.Cmd {
 	a.toastID++
 	id := a.toastID
-	a.toastText = text
+	a.toastText = sanitize.Text(text)
 	a.toastLevel = level
 	return tea.Tick(4*time.Second, func(time.Time) tea.Msg {
 		return clearToastMsg{id: id}
@@ -551,6 +707,9 @@ func (a *App) visibleRows() int {
 	reserved := 8
 	if a.showInspector {
 		reserved += 5
+		if e, ok := a.currentEntry(); ok && sanitize.Text(e.ContainerName) != "" {
+			reserved++
+		}
 	}
 	rows := a.height - reserved
 	if rows < 3 {
@@ -916,11 +1075,11 @@ func (a *App) renderTable(width int) string {
 			PadRight(portStr, layout.portW),
 		}
 		if layout.showProto {
-			rowCols = append(rowCols, PadRight(string(e.Protocol), layout.protoW))
+			rowCols = append(rowCols, PadRight(sanitize.Text(string(e.Protocol)), layout.protoW))
 		}
 		rowCols = append(rowCols,
 			PadRight(fmt.Sprintf("%d", e.PID), layout.pidW),
-			PadRight(e.ProcessName, layout.procW),
+			PadRight(sanitize.Text(e.ProcessName), layout.procW),
 		)
 		if layout.showMem {
 			rowCols = append(rowCols, PadRight(FormatBytes(e.MemoryRSS), layout.memW))
@@ -932,12 +1091,16 @@ func (a *App) renderTable(width int) string {
 			rowCols = append(rowCols, PadRight(FormatUptime(e.Uptime), layout.upW))
 		}
 		if layout.showService {
-			addr := e.LocalAddr
-			if !e.IsListening() && e.Status != "" {
-				addr = fmt.Sprintf("%s (%s)", e.LocalAddr, e.Status)
+			localAddr := sanitize.Text(e.LocalAddr)
+			status := sanitize.Text(e.Status)
+			tag := sanitize.Text(e.Tag)
+
+			addr := localAddr
+			if !e.IsListening() && status != "" {
+				addr = fmt.Sprintf("%s (%s)", localAddr, status)
 			}
 
-			badge := a.styles.CategoryBadgeMax(e.Category, e.Tag, layout.tagAddrW)
+			badge := a.styles.CategoryBadgeMax(e.Category, tag, layout.tagAddrW)
 			servicePart := Truncate(addr, layout.tagAddrW)
 			if badge != "" {
 				badgeW := lipgloss.Width(badge)
@@ -989,10 +1152,12 @@ func (a *App) renderInspector(width int) string {
 		)
 	}
 
-	titlePlain := fmt.Sprintf("Inspector • :%d (%s PID %d)", e.Port, e.ProcessName, e.PID)
+	procName := sanitize.Text(e.ProcessName)
+	sysReason := sanitize.Text(e.SystemReason)
+	titlePlain := fmt.Sprintf("Inspector • :%d (%s PID %d)", e.Port, procName, e.PID)
 	var title string
-	if e.IsSystem && e.SystemReason != "" {
-		sysPlain := "🔒 " + e.SystemReason
+	if e.IsSystem && sysReason != "" {
+		sysPlain := "🔒 " + sysReason
 		sysW := lipgloss.Width(sysPlain)
 		if contentW-sysW-2 >= 18 {
 			title = a.styles.InspectorTitle.Render(Truncate(titlePlain, contentW-sysW-2)) +
@@ -1004,21 +1169,22 @@ func (a *App) renderInspector(width int) string {
 		title = a.styles.InspectorTitle.Render(Truncate(titlePlain, contentW))
 	}
 
-	cmdText := e.Cmdline
-	if cmdText == "" {
-		cmdText = e.Exe
+	cmdText := sanitize.Text(sanitize.MaskSecrets(e.Cmdline))
+	if strings.TrimSpace(cmdText) == "" {
+		cmdText = sanitize.Text(e.Exe)
 	}
-	if cmdText == "" {
+	if strings.TrimSpace(cmdText) == "" {
 		cmdText = "(unavailable — try elevated privileges)"
 	}
 
-	cwd := e.Cwd
-	if cwd == "" {
+	cwd := sanitize.Text(e.Cwd)
+	if strings.TrimSpace(cwd) == "" {
 		cwd = "—"
 	}
+	parentName := sanitize.Text(e.ParentName)
 	parent := fmt.Sprintf("PID %d", e.PPID)
-	if e.ParentName != "" {
-		parent = fmt.Sprintf("%s (%d)", e.ParentName, e.PPID)
+	if parentName != "" {
+		parent = fmt.Sprintf("%s (%d)", parentName, e.PPID)
 	}
 	if e.PPID <= 0 {
 		parent = "—"
@@ -1029,18 +1195,33 @@ func (a *App) renderInspector(width int) string {
 		Truncate(cwd, max(12, contentW/3)),
 		Truncate(parent, 22),
 		e.ChildrenCount,
-		e.LocalAddr,
+		sanitize.Text(e.LocalAddr),
 		e.Port,
-		e.Family,
+		sanitize.Text(e.Family),
 	)
 
-	content := strings.Join([]string{
+	lines := []string{
 		title,
 		a.styles.Muted.Render("Cmd: ") + Truncate(cmdText, max(4, contentW-5)),
-		a.styles.Muted.Render(Truncate(metaLine, contentW)),
-	}, "\n")
+	}
+	containerName := sanitize.Text(e.ContainerName)
+	containerImage := sanitize.Text(e.ContainerImage)
+	if containerName != "" {
+		containerInfo := containerName
+		if containerImage != "" {
+			containerInfo = fmt.Sprintf("%s (%s)", containerName, containerImage)
+		}
+		const label = "Container: "
+		labelW := lipgloss.Width(label)
+		if contentW > labelW+2 {
+			lines = append(lines, a.styles.Muted.Render(label)+Truncate(containerInfo, contentW-labelW))
+		} else {
+			lines = append(lines, a.styles.Muted.Render(Truncate(label+containerInfo, contentW)))
+		}
+	}
+	lines = append(lines, a.styles.Muted.Render(Truncate(metaLine, contentW)))
 
-	return a.styles.InspectorBox.Width(boxW).Render(content)
+	return a.styles.InspectorBox.Width(boxW).Render(strings.Join(lines, "\n"))
 }
 
 func (a *App) renderFooter(width int) string {
@@ -1051,7 +1232,7 @@ func (a *App) renderFooter(width int) string {
 
 	var toast string
 	if a.toastText != "" {
-		toastPlain := Truncate(a.toastText, avail)
+		toastPlain := Truncate(sanitize.Text(a.toastText), avail)
 		switch a.toastLevel {
 		case toastSuccess:
 			toast = a.styles.ToastSuccess.Render(toastPlain)
@@ -1065,7 +1246,7 @@ func (a *App) renderFooter(width int) string {
 	}
 
 	helpPlain := Truncate(
-		"↑/k ↓/j move • / filter • x kill • X tree-kill • space select • l listen/all • s sort • tab details • t theme • ? help • q quit",
+		"↑/k ↓/j move • / filter • x kill • X tree-kill • o/y open/copy • space select • l listen/all • s sort • tab details • t theme • ? help • q quit",
 		avail,
 	)
 	help := a.styles.HelpBar.Render(helpPlain)
@@ -1086,7 +1267,7 @@ func (a *App) renderConfirmScreen(width int) string {
 	lines = append(lines, lipgloss.NewStyle().Bold(true).Foreground(a.styles.Theme.Red).Render("⚠ Confirmation Required: "+action))
 	lines = append(lines, "")
 	for _, r := range a.confirm.reasons {
-		lines = append(lines, "  • "+r)
+		lines = append(lines, "  • "+sanitize.Text(r))
 	}
 	lines = append(lines, "")
 	lines = append(lines, a.styles.Muted.Render("Press [y] or [Enter] to confirm, [n] or [Esc] to cancel."))
@@ -1097,6 +1278,11 @@ func (a *App) renderConfirmScreen(width int) string {
 
 func (a *App) renderHelpScreen(width int) string {
 	boxW := min(max(36, width-4), 76)
+	contentW := max(20, boxW-4)
+	metaSummary := Truncate(fmt.Sprintf("%s v%s • %s", buildinfo.AppName, buildinfo.Version, buildinfo.License), contentW)
+	metaSource := Truncate(buildinfo.ShortSourceURL, contentW)
+	metaCopy := Truncate(buildinfo.Copyright, contentW)
+	metaWarranty := Truncate("No warranty. Redistributable under GPL-3.0-only.", contentW)
 	helpLines := []string{
 		a.styles.TitleBadge.Render("PORTKILL — KEYBINDINGS"),
 		"",
@@ -1106,6 +1292,8 @@ func (a *App) renderHelpScreen(width int) string {
 		"  esc             Clear filter or selection",
 		"  x / del         Instant kill (graceful -> force)",
 		"  X               Instant tree-kill (process + children)",
+		"  o / O           Open port URL / Open CWD folder",
+		"  y / Y           Copy port URL / Copy command line",
 		"  space / c       Toggle multi-select / clear selection",
 		"  l               Toggle LISTEN Only vs All connections",
 		"  s               Cycle sort (Port / CPU / Mem / PID)",
@@ -1115,8 +1303,12 @@ func (a *App) renderHelpScreen(width int) string {
 		"  q / ctrl+c      Quit",
 		"",
 		a.styles.Muted.Render("Note: Dev processes kill immediately; system/batch actions ask confirmation."),
+		a.styles.Muted.Render(metaSummary),
+		a.styles.Muted.Render(metaSource),
+		a.styles.Muted.Render(metaCopy),
+		a.styles.Muted.Render(metaWarranty),
 		a.styles.Muted.Render("Press ?, esc, or q to close help."),
 	}
 	box := a.styles.HelpModal.Width(boxW).Render(strings.Join(helpLines, "\n"))
-	return lipgloss.Place(width, max(a.height, 22), lipgloss.Center, lipgloss.Center, box)
+	return lipgloss.Place(width, max(a.height, 29), lipgloss.Center, lipgloss.Center, box)
 }

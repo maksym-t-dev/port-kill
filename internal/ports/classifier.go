@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import "strings"
@@ -8,7 +12,12 @@ func Classify(port uint32, procName, cmdline string, isSystem bool) (string, Cat
 		return "System", CategorySystem
 	}
 
-	tokens := cmdlineTokens(cmdline)
+	args := splitCmdlineArgs(cmdline)
+	if tag, cat, ok := classifyKubectl(procName, args); ok {
+		return tag, cat
+	}
+
+	tokens := cmdlineTokensFromArgs(args)
 
 	// Command-line framework / service signatures (most specific first).
 	cmdRules := []struct {
@@ -42,7 +51,6 @@ func Classify(port uint32, procName, cmdline string, isSystem bool) (string, Cat
 		{tokens: []string{"minio"}, tag: "MinIO", category: CategoryDB},
 		{tokens: []string{"docker", "dockerd", "docker-proxy"}, prefixes: []string{"com.docker."}, tag: "Docker", category: CategoryContainer},
 		{tokens: []string{"containerd"}, prefixes: []string{"containerd-shim"}, tag: "containerd", category: CategoryContainer},
-		{tokens: []string{"kubectl"}, tag: "k8s-proxy", category: CategoryContainer},
 		{tokens: []string{"cloudflared"}, tag: "Cloudflare", category: CategoryWeb},
 		{tokens: []string{"ngrok"}, tag: "ngrok", category: CategoryWeb},
 	}
@@ -203,13 +211,220 @@ func Classify(port uint32, procName, cmdline string, isSystem bool) (string, Cat
 	return "", CategoryOther
 }
 
+var kubectlValueFlags = map[string]struct{}{
+	"--token":                 {},
+	"--kubeconfig":            {},
+	"--client-key":            {},
+	"--client-certificate":    {},
+	"--certificate-authority": {},
+	"--password":              {},
+	"--username":              {},
+	"--as":                    {},
+	"--as-group":              {},
+	"--as-uid":                {},
+	"--context":               {},
+	"--cluster":               {},
+	"--user":                  {},
+	"--server":                {},
+	"-s":                      {},
+	"--address":               {},
+	"--pod-running-timeout":   {},
+	"--cache-dir":             {},
+	"--kuberc":                {},
+	"--log-flush-frequency":   {},
+	"--profile":               {},
+	"--profile-output":        {},
+	"--request-timeout":       {},
+	"--tls-server-name":       {},
+	"--v":                     {},
+	"-v":                      {},
+	"--vmodule":               {},
+}
+
+func classifyKubectl(procName string, args []string) (string, Category, bool) {
+	isBinaryKubectl := len(args) > 0 && normalizeProcName(args[0]) == "kubectl"
+	isProcKubectl := normalizeProcName(procName) == "kubectl"
+	if !isBinaryKubectl && !isProcKubectl {
+		return "", "", false
+	}
+
+	startIdx := 0
+	if isBinaryKubectl {
+		startIdx = 1
+	}
+
+	var (
+		hasPortForward bool
+		namespace      string
+		target         string
+		endOfFlags     bool
+	)
+
+	for i := startIdx; i < len(args); i++ {
+		arg := args[i]
+		if !endOfFlags {
+			if arg == "--" {
+				endOfFlags = true
+				continue
+			}
+			if ns, advance, ok := parseKubectlNamespaceFlag(args, i); ok {
+				if ns != "" {
+					namespace = ns
+				}
+				i += advance
+				continue
+			}
+			if _, ok := kubectlValueFlags[arg]; ok {
+				// Consume the flag's value so sensitive or non-target values never leak into Tag.
+				if i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+		}
+
+		if !hasPortForward {
+			if arg == "port-forward" {
+				hasPortForward = true
+				continue
+			}
+			// Non-port-forward kubectl invocations (e.g. kubectl proxy) retain the legacy tag.
+			return "k8s-proxy", CategoryContainer, true
+		}
+
+		if target == "" && !isKubectlPortSpec(arg) {
+			target = shortenK8sResource(arg)
+		}
+	}
+
+	if !hasPortForward || target == "" {
+		return "k8s-proxy", CategoryContainer, true
+	}
+	if namespace != "" {
+		return "k8s: " + target + " (" + namespace + ")", CategoryContainer, true
+	}
+	return "k8s: " + target, CategoryContainer, true
+}
+
+func parseKubectlNamespaceFlag(args []string, i int) (ns string, advance int, matched bool) {
+	arg := args[i]
+	switch {
+	case arg == "-n" || arg == "--namespace":
+		if i+1 < len(args) {
+			return strings.TrimSpace(args[i+1]), 1, true
+		}
+		return "", 0, true
+	case strings.HasPrefix(arg, "-n="):
+		return strings.TrimSpace(strings.TrimPrefix(arg, "-n=")), 0, true
+	case strings.HasPrefix(arg, "--namespace="):
+		return strings.TrimSpace(strings.TrimPrefix(arg, "--namespace=")), 0, true
+	default:
+		return "", 0, false
+	}
+}
+
+func isKubectlPortSpec(arg string) bool {
+	if arg == "" {
+		return false
+	}
+	if isAllASCIIDigits(arg) {
+		return true
+	}
+	if strings.Contains(arg, "/") {
+		return false
+	}
+
+	// Support bracketed IPv6 bind prefixes like "[::1]:8080:80" or "[::1]::80".
+	if strings.HasPrefix(arg, "[") {
+		end := strings.IndexByte(arg, ']')
+		if end <= 1 || end+1 >= len(arg) || arg[end+1] != ':' {
+			return false
+		}
+		parts := strings.Split(arg[end+2:], ":")
+		return len(parts) == 2 && (parts[0] == "" || isAllASCIIDigits(parts[0])) && isKubectlPortToken(parts[1])
+	}
+
+	parts := strings.Split(arg, ":")
+	switch len(parts) {
+	case 2:
+		return (parts[0] == "" || isAllASCIIDigits(parts[0])) && isKubectlPortToken(parts[1])
+	case 3:
+		return parts[0] != "" && (parts[1] == "" || isAllASCIIDigits(parts[1])) && isKubectlPortToken(parts[2])
+	default:
+		return false
+	}
+}
+
+func isKubectlPortToken(s string) bool {
+	if isAllASCIIDigits(s) {
+		return true
+	}
+	if s == "" || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isUpper && !isDigit && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func shortenK8sResource(target string) string {
+	slash := strings.IndexByte(target, '/')
+	if slash <= 0 {
+		return target
+	}
+	resType := strings.ToLower(target[:slash])
+	resName := target[slash+1:]
+	if resName == "" {
+		return target
+	}
+	switch resType {
+	case "service", "services", "svc":
+		return "svc/" + resName
+	case "deployment", "deployments", "deploy":
+		return "deploy/" + resName
+	case "statefulset", "statefulsets", "sts":
+		return "sts/" + resName
+	case "replicaset", "replicasets", "rs":
+		return "rs/" + resName
+	case "pod", "pods":
+		return "pod/" + resName
+	default:
+		return target
+	}
+}
+
 var scriptExtensions = []string{
 	".exe", ".cmd", ".bat", ".ps1", ".sh",
 	".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py",
 }
 
 func cmdlineTokens(cmdline string) map[string]struct{} {
-	args := splitCmdlineArgs(cmdline)
+	return cmdlineTokensFromArgs(splitCmdlineArgs(cmdline))
+}
+
+func cmdlineTokensFromArgs(args []string) map[string]struct{} {
 	if len(args) == 0 {
 		return nil
 	}

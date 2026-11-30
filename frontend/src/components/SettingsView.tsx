@@ -1,13 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 import React, { useEffect, useState } from "react";
-import type { SettingsDTO, ThemeName } from "../types";
+import type { AppInfoDTO, SettingsDTO, ThemeName } from "../types";
 import { isHotkeyDisabled } from "../utils/hotkey";
 import { InfoIcon } from "./Icons";
 
 interface SettingsViewProps {
   settings: SettingsDTO;
+  appInfo: AppInfoDTO;
   isSaving: boolean;
   onPreviewTheme: (theme: ThemeName) => void;
   onSave: (draft: SettingsDTO) => Promise<void>;
+  onOpenURL: (url: string) => void;
 }
 
 const HOTKEY_PRESETS: Array<{ label: string; value: string }> = [
@@ -45,9 +51,11 @@ const isPresetDisabled = isHotkeyDisabled;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  appInfo,
   isSaving,
   onPreviewTheme,
   onSave,
+  onOpenURL,
 }) => {
   const [draft, setDraft] = useState<SettingsDTO>(settings);
 
@@ -232,6 +240,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {isSaving ? "Saving…" : "Save Settings"}
         </button>
       </div>
+
+      <section className="pk-setting-group pk-about-group" aria-label="About PortKill">
+        <div className="pk-setting-title">
+          <span>About {appInfo.name}</span>
+          <span className="pk-ins-label mono">v{appInfo.version}</span>
+        </div>
+        <div className="pk-about-meta">
+          <span>License: {appInfo.license}</span>
+          <span>{appInfo.copyright}</span>
+          <span>No warranty. Redistributable under GPL-3.0-only.</span>
+        </div>
+        <div className="pk-about-actions">
+          <button
+            type="button"
+            className="pk-btn-secondary pk-about-btn"
+            onClick={() => onOpenURL(appInfo.source_url)}
+          >
+            Source &amp; License on GitHub
+          </button>
+        </div>
+      </section>
     </form>
   );
 };

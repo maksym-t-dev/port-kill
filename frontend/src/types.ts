@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 export type PortCategory =
   | "web"
   | "db"
@@ -39,6 +43,11 @@ export interface PortItem {
   is_system: boolean;
   system_reason?: string;
   read_only: boolean;
+  container_id?: string;
+  container_name?: string;
+  container_image?: string;
+  container_host?: boolean;
+  local_url?: string;
 }
 
 export interface PortListResponse {
@@ -56,6 +65,12 @@ export interface KillResponse {
   error?: string;
 }
 
+export interface ActionResponse {
+  success: boolean;
+  message?: string;
+  error?: string;
+}
+
 export interface SettingsDTO {
   hotkey: string;
   theme: ThemeName;
@@ -63,6 +78,14 @@ export interface SettingsDTO {
   show_advanced_tab: boolean;
   autostart: boolean;
   hotkey_error?: string;
+}
+
+export interface AppInfoDTO {
+  name: string;
+  version: string;
+  license: string;
+  copyright: string;
+  source_url: string;
 }
 
 export interface ToastState {
@@ -74,10 +97,17 @@ export interface ToastState {
 declare global {
   interface Window {
     pkListPorts?: (tab: PortTab) => Promise<PortListResponse>;
-    pkKillPort?: (pid: number, tree: boolean) => Promise<KillResponse>;
+    pkKillPort?: (
+      pid: number,
+      tree: boolean,
+      confirmSensitive?: boolean
+    ) => Promise<KillResponse>;
     pkGetSettings?: () => Promise<SettingsDTO>;
     pkSaveSettings?: (req: SettingsDTO) => Promise<SettingsDTO>;
+    pkGetAppInfo?: () => Promise<AppInfoDTO>;
     pkOpenTUI?: () => Promise<boolean>;
     pkHideWindow?: () => Promise<void>;
+    pkOpenURL?: (url: string) => Promise<ActionResponse>;
+    pkOpenFolder?: (dir: string) => Promise<ActionResponse>;
   }
 }

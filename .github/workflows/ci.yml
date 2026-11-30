@@ -5,6 +5,9 @@ on:
     branches: [main, master, "feat/**"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   frontend:
     name: Frontend (Typecheck & Build)
@@ -13,8 +16,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -31,14 +36,20 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
-      - name: Verify clean clone Go vet & tests
-        run: |
-          go vet ./...
-          go test -count=1 ./...
+      - name: Verify clean clone Go vet
+        run: go vet ./...
+      - name: Run Go tests (Unix with race detector)
+        if: matrix.os != 'windows-latest'
+        run: go test -race -count=1 ./...
+      - name: Run Go tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: go test -count=1 ./...
       - name: Build all packages
         run: go build ./...
 
@@ -46,13 +57,15 @@ jobs:
     name: Windows Full Tray Build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
           go-version-file: go.mod
       - name: Build frontend bundle
@@ -67,3 +80,28 @@ jobs:
           go build -ldflags "-H=windowsgui" -o portkill-tray.exe ./cmd/portkill-tray
       - name: Run full Windows tests with embedded bundle
         run: go test -count=1 ./...
+
+  license-check:
+    name: License & Compliance Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Download Go modules
+        run: go mod download
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci --ignore-scripts
+      - name: Verify licenses and generate THIRD_PARTY_LICENSES.txt
+        run: |
+          go run ./scripts/licenses --check --require-node-modules --out build/THIRD_PARTY_LICENSES.txt
+          test -s build/THIRD_PARTY_LICENSES.txt
+          test -z "$(git status --porcelain)"

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import (
@@ -48,11 +52,15 @@ type PortEntry struct {
 	Uptime        time.Duration `json:"uptime"`
 	ChildrenCount int           `json:"children_count"`
 	ChildPIDs     []int32       `json:"child_pids,omitempty"`
-	Tag           string        `json:"tag,omitempty"`
-	Category      Category      `json:"category"`
-	IsSystem      bool          `json:"is_system"`
-	SystemReason  string        `json:"system_reason,omitempty"`
-	AccessDenied  bool          `json:"access_denied,omitempty"`
+	Tag            string        `json:"tag,omitempty"`
+	Category       Category      `json:"category"`
+	IsSystem       bool          `json:"is_system"`
+	SystemReason   string        `json:"system_reason,omitempty"`
+	AccessDenied   bool          `json:"access_denied,omitempty"`
+	ContainerID    string        `json:"container_id,omitempty"`
+	ContainerName  string        `json:"container_name,omitempty"`
+	ContainerImage string        `json:"container_image,omitempty"`
+	ContainerHost  bool          `json:"container_host,omitempty"`
 }
 
 // Key uniquely identifies a port/protocol/PID combination for selection tracking.
@@ -93,6 +101,12 @@ func (e PortEntry) MatchesQuery(query string) bool {
 		return true
 	}
 	if strings.Contains(strings.ToLower(e.LocalAddr), q) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(e.ContainerName), q) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(e.ContainerImage), q) {
 		return true
 	}
 	return false

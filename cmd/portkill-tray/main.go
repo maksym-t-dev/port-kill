@@ -1,5 +1,9 @@
 //go:build windows
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package main
 
 import (
@@ -15,6 +19,7 @@ import (
 	"github.com/maksym-t-dev/port-kill/internal/bridge"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/desktop"
+	"github.com/maksym-t-dev/port-kill/internal/docker"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
 	"github.com/maksym-t-dev/port-kill/internal/tray"
@@ -41,7 +46,7 @@ func main() {
 	desktop.EnablePerMonitorDPIAwareness()
 
 	cfg := config.Load()
-	scanner := ports.NewScanner()
+	scanner := ports.NewScannerWithEnricher(docker.NewClient())
 	killer := process.NewKiller()
 
 	var popover *desktop.Popover
@@ -124,8 +129,8 @@ func openTerminalTUI() error {
 	// Prefer Windows Terminal when available and the path does not contain ';',
 	// which wt.exe interprets as a subcommand separator.
 	if !strings.Contains(portkillExe, ";") {
-		if wtPath, lookErr := exec.LookPath("wt.exe"); lookErr == nil {
-			cmd := exec.Command(wtPath, "--title", "PortKill", portkillExe)
+		if wtPath, ok := resolveWindowsTerminalExecutable(); ok {
+			cmd := exec.Command(wtPath, "--title", "PortKill", "--", portkillExe)
 			if startErr := cmd.Start(); startErr == nil {
 				go func() {
 					_ = cmd.Wait()
@@ -139,6 +144,19 @@ func openTerminalTUI() error {
 	// safely handling spaces, '&', and special characters in portkillExe while
 	// attaching the new console directly to stdin/stdout/stderr.
 	return launchInNewConsole(portkillExe)
+}
+
+func resolveWindowsTerminalExecutable() (string, bool) {
+	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		candidate := filepath.Join(localAppData, "Microsoft", "WindowsApps", "wt.exe")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, true
+		}
+	}
+	if wtPath, err := exec.LookPath("wt.exe"); err == nil {
+		return wtPath, true
+	}
+	return "", false
 }
 
 func launchInNewConsole(portkillExe string) error {
@@ -181,15 +199,16 @@ func launchInNewConsole(portkillExe string) error {
 
 func resolvePortKillExecutable() (string, error) {
 	if selfPath, err := os.Executable(); err == nil {
+		if resolved, symErr := filepath.EvalSymlinks(selfPath); symErr == nil {
+			selfPath = resolved
+		}
 		candidate := filepath.Join(filepath.Dir(selfPath), "portkill.exe")
 		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
 			return candidate, nil
 		}
 	}
-	for _, name := range []string{"portkill.exe", "portkill"} {
-		if found, err := exec.LookPath(name); err == nil {
-			return found, nil
-		}
+	if found, err := exec.LookPath("portkill.exe"); err == nil {
+		return found, nil
 	}
 	return "", fmt.Errorf("could not locate portkill.exe next to executable or in PATH")
 }

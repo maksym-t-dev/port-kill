@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import (
@@ -221,6 +225,11 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"Memory Compression",
 		"spoolsv.exe",
 		"WUDFHost.exe",
+		"vmmem",
+		"vmmemwsl",
+		"conhost.exe",
+		"wmiprvse.exe",
+		`C:\Windows\System32\svchost.exe`,
 	}
 	for _, proc := range winProcs {
 		if sys, reason := assessSafetyForOS("windows", 9000, proc, false); !sys || reason == "" {
@@ -239,6 +248,12 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"systemd-journald",
 		"systemd-udevd",
 		"kernel_task",
+		"containerd",
+		"Xorg",
+		"Xwayland",
+		"pipewire",
+		"/sbin/init",
+		"/usr/lib/systemd/systemd",
 	}
 	for _, proc := range unixProcs {
 		if sys, reason := assessSafetyForOS("darwin", 9000, proc, false); !sys || reason == "" {
@@ -248,11 +263,18 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 	if sys, _ := assessSafetyForOS("linux", 1, "anything", false); !sys {
 		t.Error("expected Unix PID 1 to be protected")
 	}
+	if !IsContainerHostName(`C:\Program Files\Docker\Docker\resources\com.docker.backend.exe`) {
+		t.Error("expected com.docker.backend.exe path to match IsContainerHostName")
+	}
+	if IsContainerHostName("vpnkit") || IsContainerHostName("docker-proxy") {
+		t.Error("vpnkit/docker-proxy must not match IsContainerHostName")
+	}
 }
 
 func TestDetectAccessDenied(t *testing.T) {
 	tests := []struct {
 		name    string
+		ctErr   error
 		nameErr error
 		cmdErr  error
 		exeErr  error
@@ -260,6 +282,11 @@ func TestDetectAccessDenied(t *testing.T) {
 		exe     string
 		want    bool
 	}{
+		{
+			name:   "createTime access is denied",
+			ctErr:  errors.New("Access is denied."),
+			want:   true,
+		},
 		{
 			name:   "cmdline access is denied even when name succeeds",
 			cmdErr: errors.New("Access is denied."),
@@ -298,7 +325,7 @@ func TestDetectAccessDenied(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := detectAccessDenied(tc.nameErr, tc.cmdErr, tc.exeErr, tc.cmdline, tc.exe); got != tc.want {
+			if got := detectAccessDenied(tc.ctErr, tc.nameErr, tc.cmdErr, tc.exeErr, tc.cmdline, tc.exe); got != tc.want {
 				t.Fatalf("detectAccessDenied() = %v, want %v", got, tc.want)
 			}
 		})

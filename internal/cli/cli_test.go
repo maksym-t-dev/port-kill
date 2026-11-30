@@ -1,12 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package cli
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
@@ -143,8 +150,8 @@ func TestCLISystemProcessPromptsAndCancels(t *testing.T) {
 }
 
 func TestCLIVersion(t *testing.T) {
-	if Version != "0.2.0" {
-		t.Fatalf("expected Version 0.2.0, got %q", Version)
+	if buildinfo.Version != "0.3.0" {
+		t.Fatalf("expected Version 0.3.0, got %q", buildinfo.Version)
 	}
 	for _, arg := range []string{"version", "-v", "--version"} {
 		out := &bytes.Buffer{}
@@ -159,8 +166,15 @@ func TestCLIVersion(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("arg %q: expected exit 0, got %d", arg, code)
 		}
-		if strings.TrimSpace(out.String()) != "portkill v0.2.0" {
-			t.Fatalf("arg %q: unexpected output %q", arg, out.String())
+		got := strings.TrimSpace(out.String())
+		lines := strings.Split(got, "\n")
+		if len(lines) == 0 || lines[0] != "portkill v0.3.0" {
+			t.Fatalf("arg %q: unexpected first line in %q", arg, out.String())
+		}
+		for _, want := range []string{buildinfo.Copyright, buildinfo.License, buildinfo.SourceURL} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("arg %q: expected %q in output %q", arg, want, got)
+			}
 		}
 	}
 }
@@ -420,6 +434,278 @@ func TestCLIListCPUColumn(t *testing.T) {
 		}
 		if len(decoded) != 1 || decoded[0].Port != 5173 {
 			t.Fatalf("expected only port 5173, got %+v", decoded)
+		}
+	})
+}
+
+func TestReorderFlagsDoubleDash(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		valueFlags map[string]bool
+		want       []string
+	}{
+		{
+			name:       "flag after positional moves ahead",
+			args:       []string{"3000", "-t"},
+			valueFlags: portValueFlags,
+			want:       []string{"-t", "3000"},
+		},
+		{
+			name:       "double dash stops flag reordering",
+			args:       []string{"3000", "--", "-t"},
+			valueFlags: portValueFlags,
+			want:       []string{"3000", "--", "-t"},
+		},
+		{
+			name:       "listen before double dash vs after double dash",
+			args:       []string{"3000", "--listen", "--", "--all", "-f"},
+			valueFlags: portValueFlags,
+			want:       []string{"--listen", "3000", "--", "--all", "-f"},
+		},
+		{
+			name:       "listen after double dash stays after double dash",
+			args:       []string{"3000", "--", "--listen"},
+			valueFlags: portValueFlags,
+			want:       []string{"3000", "--", "--listen"},
+		},
+		{
+			name:       "leading double dash preserves all trailing flags",
+			args:       []string{"--", "--listen", "-p", "3000"},
+			valueFlags: portValueFlags,
+			want:       []string{"--", "--listen", "-p", "3000"},
+		},
+		{
+			name:       "value flag does not swallow double dash",
+			args:       []string{"-p", "--", "3000", "--listen"},
+			valueFlags: portValueFlags,
+			want:       []string{"-p", "--", "3000", "--listen"},
+		},
+		{
+			name:       "wait value flag does not swallow double dash",
+			args:       []string{"--host", "--", "--up", "3000"},
+			valueFlags: waitValueFlags,
+			want:       []string{"--host", "--", "--up", "3000"},
+		},
+		{
+			name:       "positional before value flag followed by double dash",
+			args:       []string{"3000", "-p", "--", "-t"},
+			valueFlags: portValueFlags,
+			want:       []string{"-p", "3000", "--", "-t"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := reorderFlags(tc.args, tc.valueFlags)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("reorderFlags(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCLISubcommandHelpAndInvalidFlags(t *testing.T) {
+	helpCases := []struct {
+		name     string
+		args     []string
+		wantText string
+	}{
+		{name: "ls --help", args: []string{"ls", "--help"}, wantText: "-show-secrets"},
+		{name: "ls -h", args: []string{"ls", "-h"}, wantText: "Usage of ls:"},
+		{name: "kill --help", args: []string{"kill", "--help"}, wantText: "Usage of kill:"},
+		{name: "kill -h", args: []string{"kill", "-h"}, wantText: "-tree"},
+		{name: "wait --help", args: []string{"wait", "--help"}, wantText: "Usage of wait:"},
+		{name: "wait -h", args: []string{"wait", "-h"}, wantText: "-down"},
+		{name: "quick kill --help", args: []string{"3000", "--help"}, wantText: "Usage of kill:"},
+	}
+
+	for _, tc := range helpCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+
+			code := r.Run(context.Background(), tc.args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d (stderr: %s)", tc.args, code, errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("%v: expected empty stderr on help, got %q", tc.args, errOut.String())
+			}
+			if !strings.Contains(out.String(), tc.wantText) {
+				t.Fatalf("%v: expected %q in stdout, got %q", tc.args, tc.wantText, out.String())
+			}
+		})
+	}
+
+	for _, badArgs := range [][]string{
+		{"ls", "--definitely-unknown"},
+		{"kill", "--definitely-unknown"},
+		{"wait", "--definitely-unknown"},
+	} {
+		t.Run("invalid_"+badArgs[0], func(t *testing.T) {
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+
+			code := r.Run(context.Background(), badArgs)
+			if code != 2 {
+				t.Fatalf("%v: expected exit 2, got %d", badArgs, code)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("%v: expected empty stdout on flag error, got %q", badArgs, out.String())
+			}
+			if errOut.Len() == 0 {
+				t.Fatalf("%v: expected error output on stderr", badArgs)
+			}
+		})
+	}
+}
+
+type failingErrKiller struct {
+	err error
+}
+
+func (f *failingErrKiller) Kill(_ context.Context, pid int32, _ process.KillMode) process.KillResult {
+	return process.KillResult{PID: pid, Err: f.err}
+}
+
+func TestCLIListShowSecretsAndSanitization(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1\x1b[31m\u202E",
+			PID:         4242,
+			ProcessName: "node\x1b[2J\x1b[31m.exe",
+			Tag:         "Vite\x1b]0;EvilTitle\x07",
+			Cmdline:     "node server.js --token=supersecret99 --database-url postgres://admin:dbpass42@127.0.0.1:5432/db --port=3000",
+		},
+	}
+
+	t.Run("ls --json masks secrets by default", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+
+		code := r.Run(context.Background(), []string{"ls", "--json"})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		var decoded []ports.PortEntry
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if len(decoded) != 1 {
+			t.Fatalf("expected 1 entry, got %d", len(decoded))
+		}
+		cmd := decoded[0].Cmdline
+		if strings.Contains(cmd, "supersecret99") || strings.Contains(cmd, "dbpass42") {
+			t.Fatalf("expected secrets masked by default in ls --json, got %q", cmd)
+		}
+		if !strings.Contains(cmd, "--token=***") || !strings.Contains(cmd, "postgres://admin:***@127.0.0.1:5432/db") || !strings.Contains(cmd, "--port=3000") {
+			t.Fatalf("unexpected masked cmdline: %q", cmd)
+		}
+	})
+
+	t.Run("ls --json --show-secrets outputs unmasked cmdline", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+
+		code := r.Run(context.Background(), []string{"ls", "--json", "--show-secrets"})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		var decoded []ports.PortEntry
+		if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if decoded[0].Cmdline != entries[0].Cmdline {
+			t.Fatalf("expected unmasked cmdline %q, got %q", entries[0].Cmdline, decoded[0].Cmdline)
+		}
+	})
+
+	t.Run("ls table output strips ANSI and bidi overrides even with --show-secrets", func(t *testing.T) {
+		for _, args := range [][]string{{"ls"}, {"ls", "--show-secrets"}} {
+			out := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     &bytes.Buffer{},
+			}
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d", args, code)
+			}
+			got := out.String()
+			if strings.Contains(got, "\x1b") || strings.Contains(got, "EvilTitle") || strings.Contains(got, "\u202E") {
+				t.Fatalf("%v: expected ANSI/OSC/bidi stripped from table output, got:\n%s", args, got)
+			}
+			if !strings.Contains(got, "node.exe") || !strings.Contains(got, "[Vite] 127.0.0.1") {
+				t.Fatalf("%v: expected clean process and tag/addr in output, got:\n%s", args, got)
+			}
+		}
+	})
+
+	t.Run("kill output sanitizes process name, system reason, and error text", func(t *testing.T) {
+		sysEntries := []ports.PortEntry{
+			{
+				Port:         445,
+				PID:          4,
+				ProcessName:  "sys\x1b[31m.exe",
+				IsSystem:     true,
+				SystemReason: "Kernel\x1b]0;EvilTitle\x07",
+			},
+		}
+		out := &bytes.Buffer{}
+		errOut := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: sysEntries},
+			Killer:  &failingErrKiller{err: errors.New("denied\x1b[2J")},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     errOut,
+			In:      strings.NewReader("y\n"),
+		}
+		code := r.Run(context.Background(), []string{"kill", "445"})
+		if code != 1 {
+			t.Fatalf("expected exit 1 on kill error, got %d", code)
+		}
+		combined := out.String() + errOut.String()
+		if strings.Contains(combined, "\x1b") || strings.Contains(combined, "EvilTitle") {
+			t.Fatalf("expected ANSI stripped from kill output, got %q", combined)
+		}
+		if !strings.Contains(out.String(), "sys.exe") || !strings.Contains(out.String(), "Kernel") {
+			t.Fatalf("expected sanitized prompt in stdout, got %q", out.String())
+		}
+		if !strings.Contains(errOut.String(), "denied") {
+			t.Fatalf("expected sanitized error in stderr, got %q", errOut.String())
 		}
 	})
 }

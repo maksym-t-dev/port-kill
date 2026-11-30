@@ -1,26 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package tui
 
 import "github.com/charmbracelet/bubbles/key"
 
 // KeyMap defines all keyboard shortcuts for the TUI.
 type KeyMap struct {
-	Up        key.Binding
-	Down      key.Binding
-	Top       key.Binding
-	Bottom    key.Binding
-	Search    key.Binding
-	Escape    key.Binding
-	Kill      key.Binding
-	TreeKill  key.Binding
-	Select    key.Binding
-	ClearSel  key.Binding
-	ToggleAll key.Binding
-	Sort      key.Binding
-	Inspector key.Binding
-	Refresh   key.Binding
-	Theme     key.Binding
-	Help      key.Binding
-	Quit      key.Binding
+	Up          key.Binding
+	Down        key.Binding
+	Top         key.Binding
+	Bottom      key.Binding
+	Search      key.Binding
+	Escape      key.Binding
+	Kill        key.Binding
+	TreeKill    key.Binding
+	OpenBrowser key.Binding
+	OpenCWD     key.Binding
+	CopyURL     key.Binding
+	CopyCmd     key.Binding
+	Select      key.Binding
+	ClearSel    key.Binding
+	ToggleAll   key.Binding
+	Sort        key.Binding
+	Inspector   key.Binding
+	Refresh     key.Binding
+	Theme       key.Binding
+	Help        key.Binding
+	Quit        key.Binding
 }
 
 func DefaultKeyMap() KeyMap {
@@ -56,6 +64,22 @@ func DefaultKeyMap() KeyMap {
 		TreeKill: key.NewBinding(
 			key.WithKeys("X"),
 			key.WithHelp("X", "tree-kill"),
+		),
+		OpenBrowser: key.NewBinding(
+			key.WithKeys("o"),
+			key.WithHelp("o", "open url"),
+		),
+		OpenCWD: key.NewBinding(
+			key.WithKeys("O"),
+			key.WithHelp("O", "open cwd"),
+		),
+		CopyURL: key.NewBinding(
+			key.WithKeys("y"),
+			key.WithHelp("y", "copy url"),
+		),
+		CopyCmd: key.NewBinding(
+			key.WithKeys("Y"),
+			key.WithHelp("Y", "copy cmd"),
 		),
 		Select: key.NewBinding(
 			key.WithKeys(" "),

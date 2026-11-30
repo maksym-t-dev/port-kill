@@ -1,5 +1,9 @@
 //go:build windows
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package desktop
 
 import (
@@ -257,7 +261,7 @@ func TestGenerateICO_HeaderAndPayload(t *testing.T) {
 		t.Fatalf("ICO BitCount = %d, want 32", bpp)
 	}
 
-	const expectedTotal = 6 + 16 + 40 + (32*32*4) + (32*4)
+	const expectedTotal = 6 + 16 + 40 + (32 * 32 * 4) + (32 * 4)
 	if len(data) != expectedTotal {
 		t.Fatalf("ICO byte length = %d, want %d", len(data), expectedTotal)
 	}
@@ -267,5 +271,356 @@ func TestGenerateICO_HeaderAndPayload(t *testing.T) {
 	centerAlpha := data[pixelStart+((15*32+16)*4)+3]
 	if centerAlpha != 255 {
 		t.Fatalf("center pixel alpha = %d, want 255", centerAlpha)
+	}
+}
+
+func TestShowPopoverMsg(t *testing.T) {
+	msg1 := showPopoverMsg()
+	msg2 := showPopoverMsg()
+	if msg1 == 0 {
+		t.Fatal("showPopoverMsg() = 0, want non-zero message ID")
+	}
+	if msg1 != msg2 {
+		t.Fatalf("showPopoverMsg() not stable: %#x != %#x", msg1, msg2)
+	}
+	if (msg1 < 0xC000 || msg1 > 0xFFFF) && msg1 != wmApp+1 {
+		t.Fatalf("showPopoverMsg() = %#x, expected registered Win32 message (0xC000..0xFFFF) or fallback wmApp+1", msg1)
+	}
+}
+
+func TestFormatAutostartCommand(t *testing.T) {
+	t.Run("formats path with single backslashes and quotes", func(t *testing.T) {
+		input := `C:\Program Files\PortKill\portkill-tray.exe`
+		got, err := formatAutostartCommand(input)
+		if err != nil {
+			t.Fatalf("formatAutostartCommand(%q) unexpected error: %v", input, err)
+		}
+		want := `"C:\Program Files\PortKill\portkill-tray.exe"`
+		if got != want {
+			t.Fatalf("formatAutostartCommand(%q) = %q, want %q", input, got, want)
+		}
+		if strings.Contains(got, `\\`) {
+			t.Fatalf("formatAutostartCommand(%q) unexpectedly doubled backslashes: %q", input, got)
+		}
+	})
+
+	t.Run("formats existing file path without doubled backslashes", func(t *testing.T) {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "portkill-tray.exe")
+		if err := os.WriteFile(exe, []byte("stub"), 0o600); err != nil {
+			t.Fatalf("write stub exe: %v", err)
+		}
+		got, err := formatAutostartCommand(exe)
+		if err != nil {
+			t.Fatalf("formatAutostartCommand(%q) unexpected error: %v", exe, err)
+		}
+		if !strings.HasPrefix(got, `"`) || !strings.HasSuffix(got, `"`) {
+			t.Fatalf("formatted command %q must be double-quoted", got)
+		}
+		inner := got[1 : len(got)-1]
+		if !sameExecutablePath(inner, exe) {
+			t.Fatalf("formatted path %q does not match %q", inner, exe)
+		}
+		if !strings.HasPrefix(inner, `\\`) && strings.Contains(inner, `\\`) {
+			t.Fatalf("formatted path %q contains doubled backslashes", inner)
+		}
+	})
+
+	t.Run("rejects empty quotes and control characters", func(t *testing.T) {
+		invalids := []string{
+			"",
+			"   ",
+			`C:\bad"quote\portkill-tray.exe`,
+			"C:\\bad\nnewline\\portkill-tray.exe",
+			"C:\\bad\rreturn\\portkill-tray.exe",
+			"C:\\bad\ttab\\portkill-tray.exe",
+			"C:\\bad\x00nul\\portkill-tray.exe",
+			"C:\\bad\x7fdel\\portkill-tray.exe",
+		}
+		for _, input := range invalids {
+			if got, err := formatAutostartCommand(input); err == nil {
+				t.Fatalf("formatAutostartCommand(%q) succeeded with %q, want error", input, got)
+			}
+		}
+	})
+}
+
+func TestParseAutostartExecutable(t *testing.T) {
+	tests := []struct {
+		name   string
+		input  string
+		want   string
+		wantOK bool
+	}{
+		{
+			name:   "quoted executable",
+			input:  `"C:\Program Files\PortKill\portkill-tray.exe"`,
+			want:   `C:\Program Files\PortKill\portkill-tray.exe`,
+			wantOK: true,
+		},
+		{
+			name:   "quoted executable with arguments and outer whitespace",
+			input:  `  "C:\Program Files\PortKill\portkill-tray.exe" --minimized  `,
+			want:   `C:\Program Files\PortKill\portkill-tray.exe`,
+			wantOK: true,
+		},
+		{
+			name:   "unquoted executable",
+			input:  `C:\PortKill\portkill-tray.exe`,
+			want:   `C:\PortKill\portkill-tray.exe`,
+			wantOK: true,
+		},
+		{
+			name:   "unquoted executable with arguments",
+			input:  `C:\PortKill\portkill-tray.exe --minimized`,
+			want:   `C:\PortKill\portkill-tray.exe`,
+			wantOK: true,
+		},
+		{
+			name:   "empty string",
+			input:  "",
+			wantOK: false,
+		},
+		{
+			name:   "whitespace only",
+			input:  "   \t ",
+			wantOK: false,
+		},
+		{
+			name:   "empty quotes",
+			input:  `""`,
+			wantOK: false,
+		},
+		{
+			name:   "whitespace inside quotes",
+			input:  `"   "`,
+			wantOK: false,
+		},
+		{
+			name:   "unterminated quote",
+			input:  `"C:\Program Files\PortKill\portkill-tray.exe`,
+			wantOK: false,
+		},
+		{
+			name:   "unexpected suffix without whitespace after quote",
+			input:  `"C:\PortKill\portkill-tray.exe"extra`,
+			wantOK: false,
+		},
+		{
+			name:   "control char inside command",
+			input:  "\"C:\\PortKill\\portkill-tray.exe\"\n--bad",
+			wantOK: false,
+		},
+		{
+			name:   "embedded quote in unquoted executable",
+			input:  `C:\Port"Kill\portkill-tray.exe`,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseAutostartExecutable(tc.input)
+			if ok != tc.wantOK {
+				t.Fatalf("parseAutostartExecutable(%q) ok = %v, want %v (got=%q)", tc.input, ok, tc.wantOK, got)
+			}
+			if ok && got != tc.want {
+				t.Fatalf("parseAutostartExecutable(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsValidAutostartCommand(t *testing.T) {
+	tmpDir := t.TempDir()
+	selfExe := filepath.Join(tmpDir, "custom-tray.exe")
+	namedDir := filepath.Join(tmpDir, "with spaces")
+	if err := os.MkdirAll(namedDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	namedExe := filepath.Join(namedDir, "portkill-tray.exe")
+	otherExe := filepath.Join(tmpDir, "unrelated.exe")
+	subDir := filepath.Join(tmpDir, "portkill-tray.exe.dir")
+	missingExe := filepath.Join(tmpDir, "missing", "portkill-tray.exe")
+
+	for _, f := range []string{selfExe, namedExe, otherExe} {
+		if err := os.WriteFile(f, []byte("mz"), 0o600); err != nil {
+			t.Fatalf("write stub %q: %v", f, err)
+		}
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir %q: %v", subDir, err)
+	}
+
+	tests := []struct {
+		name     string
+		raw      string
+		selfPath string
+		want     bool
+	}{
+		{
+			name:     "quoted matching selfPath",
+			raw:      `"` + selfExe + `"`,
+			selfPath: selfExe,
+			want:     true,
+		},
+		{
+			name:     "quoted matching selfPath with args and different case",
+			raw:      `"` + strings.ToUpper(selfExe) + `" --tray`,
+			selfPath: selfExe,
+			want:     true,
+		},
+		{
+			name:     "quoted portkill-tray.exe with spaces and different selfPath",
+			raw:      `"` + namedExe + `"`,
+			selfPath: selfExe,
+			want:     true,
+		},
+		{
+			name:     "quoted portkill-tray.exe with empty selfPath",
+			raw:      `"` + namedExe + `"`,
+			selfPath: "",
+			want:     true,
+		},
+		{
+			name:     "empty command",
+			raw:      "",
+			selfPath: selfExe,
+			want:     false,
+		},
+		{
+			name:     "missing target",
+			raw:      `"` + missingExe + `"`,
+			selfPath: selfExe,
+			want:     false,
+		},
+		{
+			name:     "missing target even if matching selfPath string",
+			raw:      `"` + missingExe + `"`,
+			selfPath: missingExe,
+			want:     false,
+		},
+		{
+			name:     "unrelated existing executable",
+			raw:      `"` + otherExe + `"`,
+			selfPath: selfExe,
+			want:     false,
+		},
+		{
+			name:     "directory instead of file",
+			raw:      `"` + subDir + `"`,
+			selfPath: selfExe,
+			want:     false,
+		},
+		{
+			name:     "unterminated quote",
+			raw:      `"` + namedExe,
+			selfPath: selfExe,
+			want:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isValidAutostartCommand(tc.raw, tc.selfPath); got != tc.want {
+				t.Fatalf("isValidAutostartCommand(%q, %q) = %v, want %v", tc.raw, tc.selfPath, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSameExecutablePathAndProcess(t *testing.T) {
+	tmpDir := t.TempDir()
+	exeA := filepath.Join(tmpDir, "portkill-tray.exe")
+	exeB := filepath.Join(tmpDir, "other.exe")
+	if err := os.WriteFile(exeA, []byte("a"), 0o600); err != nil {
+		t.Fatalf("write exeA: %v", err)
+	}
+	if err := os.WriteFile(exeB, []byte("b"), 0o600); err != nil {
+		t.Fatalf("write exeB: %v", err)
+	}
+
+	if !sameExecutablePath(exeA, strings.ToUpper(exeA)) {
+		t.Fatalf("expected case-insensitive match for %q", exeA)
+	}
+	unclean := filepath.Join(tmpDir, ".", "sub", "..", "portkill-tray.exe")
+	if !sameExecutablePath(exeA, unclean) {
+		t.Fatalf("expected cleaned path %q to match %q", unclean, exeA)
+	}
+	if sameExecutablePath(exeA, exeB) {
+		t.Fatalf("expected different files %q and %q not to match", exeA, exeB)
+	}
+	if sameExecutablePath("", exeA) || sameExecutablePath(exeA, "") {
+		t.Fatal("expected empty path not to match")
+	}
+
+	if !isSameExecutableProcess(uint32(os.Getpid())) {
+		t.Fatal("expected current process PID to match os.Executable()")
+	}
+	if isSameExecutableProcess(0) {
+		t.Fatal("expected PID 0 to return false")
+	}
+	if isSameExecutableProcess(^uint32(0)) {
+		t.Fatal("expected invalid PID to return false")
+	}
+}
+
+func TestRunOnUI_ClosedBeforeCallbackRuns(t *testing.T) {
+	var queued []func()
+	p := &Popover{
+		uiThreadID: 0, // force dispatchFn path
+		closedCh:   make(chan struct{}),
+		dispatchFn: func(fn func()) {
+			queued = append(queued, fn)
+		},
+	}
+
+	runOnUICalled := false
+	p.runOnUI(func() {
+		runOnUICalled = true
+	})
+
+	forceCalled := false
+	p.runOnUIForce(func() {
+		forceCalled = true
+	})
+
+	p.markClosed()
+	for _, fn := range queued {
+		fn()
+	}
+
+	if runOnUICalled {
+		t.Fatal("runOnUI callback executed after popover was marked closed")
+	}
+	if !forceCalled {
+		t.Fatal("runOnUIForce callback did not execute after popover was marked closed")
+	}
+}
+
+func TestApplyHotkeyOnUIThread_ClearsStateWhenRestoreFails(t *testing.T) {
+	oldSpec, ok, err := ParseHotkey(DefaultHotkey)
+	if err != nil || !ok {
+		t.Fatalf("ParseHotkey(%q) failed: ok=%v err=%v", DefaultHotkey, ok, err)
+	}
+	newSpec, ok, err := ParseHotkey("Ctrl+Alt+K")
+	if err != nil || !ok {
+		t.Fatalf("ParseHotkey(Ctrl+Alt+K) failed: ok=%v err=%v", ok, err)
+	}
+
+	p := &Popover{
+		hwnd:       0, // causes RegisterWindowHotkey for both newSpec and restoring oldSpec to fail
+		hasHotkey:  true,
+		hotkeySpec: oldSpec,
+	}
+
+	if err := p.applyHotkeyOnUIThread(newSpec, true); err == nil {
+		t.Fatal("expected error registering hotkey on null HWND, got nil")
+	}
+	if p.hasHotkey {
+		t.Fatal("expected hasHotkey = false when restoring oldSpec fails")
+	}
+	if p.hotkeySpec != (HotkeySpec{}) {
+		t.Fatalf("expected hotkeySpec to be cleared, got %+v", p.hotkeySpec)
 	}
 }

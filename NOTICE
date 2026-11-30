@@ -1,0 +1,43 @@
+PortKill
+Copyright (C) 2026 Maksym (maksym-t-dev)
+Source: https://github.com/maksym-t-dev/port-kill
+License: GNU General Public License v3.0 only (GPL-3.0-only)
+
+================================================================================
+Additional Terms under GNU GPL v3.0 Section 7
+================================================================================
+
+1. Preservation of Notices (Section 7(b))
+Any copy, fork, or redistribution of PortKill (in source or binary form) must
+retain the original copyright notice ("Copyright (C) 2026 Maksym (maksym-t-dev)"),
+this NOTICE file, the LICENSE file, and the reference to the original repository
+at https://github.com/maksym-t-dev/port-kill.
+
+2. Origin & Modification Notice (Section 7(c))
+Any modified version or fork of PortKill that is distributed or made available
+to third parties must be clearly marked as modified (including in user-facing
+version/about output and release descriptions) and must not misrepresent its
+origin as an official release from https://github.com/maksym-t-dev/port-kill
+or imply endorsement by the original author.
+
+================================================================================
+Additional Permission under GNU GPL v3.0 Section 7 (Windows Tray Binary)
+================================================================================
+
+As an additional permission under Section 7 of the GNU General Public License
+version 3, you are permitted to link and embed the BSD-3-Clause-licensed
+Microsoft WebView2 SDK loader library (WebView2Loader.dll, redistributed via
+github.com/jchv/go-webview2) into compiled Windows binaries of PortKill
+(portkill-tray.exe) and distribute the resulting executable under the terms of
+GPL-3.0-only, provided that all PortKill source code (Go backend and embedded
+frontend source/build scripts) remains governed by GPL-3.0-only and the
+Microsoft WebView2 SDK license notice is preserved in distributions.
+
+================================================================================
+Third-Party Software Notices
+================================================================================
+
+PortKill uses third-party open-source Go modules, Microsoft WebView2 SDK loader
+files (BSD-3-Clause), and React frontend runtime packages (MIT). Official
+binary release archives include THIRD_PARTY_LICENSES.txt containing the full
+copyright and license notices for bundled third-party components.

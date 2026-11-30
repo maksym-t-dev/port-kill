@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 import React from "react";
 import type { PortItem, PortTab } from "../types";
 import { InfoIcon } from "./Icons";
@@ -10,9 +14,12 @@ interface PortListProps {
   isLoading: boolean;
   error?: string;
   expandedKey: string | null;
-  killingPid: number | null;
+  killingPids: Set<number>;
   onToggleExpand: (key: string) => void;
   onKill: (item: PortItem, tree: boolean) => void;
+  onOpenURL: (url: string) => Promise<void>;
+  onOpenFolder: (dir: string) => Promise<void>;
+  onCopyError: (msg: string) => void;
 }
 
 export const PortList: React.FC<PortListProps> = ({
@@ -22,9 +29,12 @@ export const PortList: React.FC<PortListProps> = ({
   isLoading,
   error,
   expandedKey,
-  killingPid,
+  killingPids,
   onToggleExpand,
   onKill,
+  onOpenURL,
+  onOpenFolder,
+  onCopyError,
 }) => {
   return (
     <div>
@@ -74,9 +84,12 @@ export const PortList: React.FC<PortListProps> = ({
               key={item.key}
               item={item}
               isExpanded={expandedKey === item.key}
-              isKilling={killingPid === item.pid}
+              isKilling={killingPids.has(item.pid)}
               onToggleExpand={onToggleExpand}
               onKill={onKill}
+              onOpenURL={onOpenURL}
+              onOpenFolder={onOpenFolder}
+              onCopyError={onCopyError}
             />
           ))}
         </div>

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import (
@@ -10,6 +14,10 @@ var windowsCoreProcesses = map[string]string{
 	"system":                    "Windows Kernel",
 	"registry":                  "Windows Registry",
 	"memory compression":        "Windows Memory Compression",
+	"vmmem":                     "Windows Subsystem / Hyper-V VM Memory",
+	"vmmem.exe":                 "Windows Subsystem / Hyper-V VM Memory",
+	"vmmemwsl":                  "WSL2 VM Memory",
+	"vmmemwsl.exe":              "WSL2 VM Memory",
 	"smss.exe":                  "Windows Session Manager",
 	"csrss.exe":                 "Windows Runtime Subsystem",
 	"wininit.exe":               "Windows Init",
@@ -18,6 +26,13 @@ var windowsCoreProcesses = map[string]string{
 	"lsass.exe":                 "Windows Security Authority",
 	"lsaiso.exe":                "Windows Credential Guard",
 	"svchost.exe":               "Windows Service Host",
+	"conhost.exe":               "Windows Console Window Host",
+	"wmiprvse.exe":              "Windows WMI Provider Host",
+	"audiodg.exe":               "Windows Audio Device Graph",
+	"searchindexer.exe":         "Windows Search Indexer",
+	"runtimebroker.exe":         "Windows Runtime Broker",
+	"smartscreen.exe":           "Windows SmartScreen",
+	"dllhost.exe":               "Windows COM Surrogate",
 	"dwm.exe":                   "Desktop Window Manager",
 	"explorer.exe":              "Windows Shell",
 	"sihost.exe":                "Windows Shell Infrastructure Host",
@@ -47,6 +62,24 @@ var unixCoreProcesses = map[string]string{
 	"systemd-resolved": "Systemd DNS Resolver",
 	"systemd-logind":   "Systemd Login Manager",
 	"networkmanager":   "NetworkManager",
+	"containerd":       "Container Runtime Daemon",
+	"xorg":             "X.Org Display Server",
+	"xwayland":         "Xwayland Display Server",
+	"wayland":          "Wayland Compositor",
+	"pipewire":         "PipeWire Media Server",
+	"pulseaudio":       "PulseAudio Sound Server",
+}
+
+// IsContainerHostName reports whether procName is a shared container runtime host daemon
+// that forwards ports for multiple containers (requires explicit confirmation rather than OS lock).
+func IsContainerHostName(procName string) bool {
+	base := normalizeProcName(procName)
+	switch base {
+	case "com.docker.backend", "com.docker.vpnkit", "wslrelay", "dockerd", "orbstack", "gvproxy", "lima", "limactl", "colima", "podman", "rootlesskit":
+		return true
+	default:
+		return false
+	}
 }
 
 // AssessSafety determines whether terminating a process requires explicit confirmation or protection.
@@ -63,6 +96,9 @@ func assessSafetyForOS(goos string, pid int32, procName string, accessDenied boo
 	}
 
 	name := strings.ToLower(strings.TrimSpace(procName))
+	if idx := strings.LastIndexAny(name, `/\`); idx >= 0 {
+		name = name[idx+1:]
+	}
 
 	if goos == "windows" {
 		if pid == 4 {

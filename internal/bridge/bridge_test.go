@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package bridge
 
 import (
@@ -57,6 +61,26 @@ func (m *mockKiller) Kill(_ context.Context, pid int32, mode process.KillMode) p
 	return res
 }
 
+type safeKillCall struct {
+	pid  int32
+	opts process.KillOptions
+}
+
+type mockSafeKiller struct {
+	mockKiller
+	safeCalls []safeKillCall
+}
+
+func (m *mockSafeKiller) KillWithOptions(_ context.Context, pid int32, opts process.KillOptions) process.KillResult {
+	m.safeCalls = append(m.safeCalls, safeKillCall{pid: pid, opts: opts})
+	res := m.result
+	res.PID = pid
+	if res.KilledCount == 0 && res.Err == nil {
+		res.KilledCount = 1
+	}
+	return res
+}
+
 func sampleEntries() []ports.PortEntry {
 	return []ports.PortEntry{
 		{
@@ -71,6 +95,7 @@ func sampleEntries() []ports.PortEntry {
 			ProcessName: "node.exe",
 			Cmdline:     "node server.js",
 			MemoryRSS:   52 * 1024 * 1024,
+			CreateTime:  1700000001001,
 			Uptime:      2*time.Hour + 5*time.Minute,
 			Tag:         "Node / Next.js",
 			Category:    ports.CategoryRuntime,
@@ -287,7 +312,7 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 	}
 
 	for _, pid := range protectedPIDs {
-		resp, err := b.KillPort(pid, false)
+		resp, err := b.KillPort(pid, false, false)
 		if err != nil {
 			t.Fatalf("KillPort(%d) returned unexpected error: %v", pid, err)
 		}
@@ -308,12 +333,15 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 	scanner := &mockScanner{entries: sampleEntries()}
 	killer := &mockKiller{}
 	b := New(scanner, killer, config.Default(), HostHooks{})
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "node.exe", createTime: 1700000001001}, nil
+	}
 
 	if _, err := b.ListPorts("dev"); err != nil {
 		t.Fatalf("ListPorts failed: %v", err)
 	}
 
-	resp, err := b.KillPort(1001, false)
+	resp, err := b.KillPort(1001, false, false)
 	if err != nil {
 		t.Fatalf("KillPort graceful unexpected error: %v", err)
 	}
@@ -322,7 +350,7 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 	}
 
 	killer.result = process.KillResult{KilledCount: 3}
-	treeResp, err := b.KillPort(1001, true)
+	treeResp, err := b.KillPort(1001, true, false)
 	if err != nil {
 		t.Fatalf("KillPort tree unexpected error: %v", err)
 	}
@@ -338,7 +366,7 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 	}
 
 	killer.result = process.KillResult{Err: errors.New("permission denied (Run as Administrator)")}
-	failResp, err := b.KillPort(1001, false)
+	failResp, err := b.KillPort(1001, false, false)
 	if err != nil {
 		t.Fatalf("KillPort error path unexpected err: %v", err)
 	}
@@ -369,7 +397,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: coreSystemProcessName()}, nil
 	}
-	sysResp, err := b.KillPort(4242, false)
+	sysResp, err := b.KillPort(4242, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached system) unexpected error: %v", err)
 	}
@@ -381,7 +409,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, os.ErrPermission
 	}
-	deniedResp, err := b.KillPort(4243, false)
+	deniedResp, err := b.KillPort(4243, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached access denied) unexpected error: %v", err)
 	}
@@ -393,7 +421,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "protected-svc.exe", accessDenied: true}, nil
 	}
-	flagDeniedResp, err := b.KillPort(4244, false)
+	flagDeniedResp, err := b.KillPort(4244, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached accessDenied flag) unexpected error: %v", err)
 	}
@@ -405,7 +433,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{notFound: true}, nil
 	}
-	missingResp, err := b.KillPort(4245, false)
+	missingResp, err := b.KillPort(4245, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached notFound) unexpected error: %v", err)
 	}
@@ -421,7 +449,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "node.exe", createTime: 1700000000000}, nil
 	}
-	okResp, err := b.KillPort(4246, false)
+	okResp, err := b.KillPort(4246, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached normal) unexpected error: %v", err)
 	}
@@ -462,7 +490,7 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 		}, nil
 	}
 
-	reusedResp, err := b.KillPort(2001, false)
+	reusedResp, err := b.KillPort(2001, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(reused PID) unexpected error: %v", err)
 	}
@@ -480,7 +508,7 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, os.ErrPermission
 	}
-	deniedResp, err := b.KillPort(2001, false)
+	deniedResp, err := b.KillPort(2001, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(reused elevated PID) unexpected error: %v", err)
 	}
@@ -498,12 +526,283 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 			createTime: 1700000000000,
 		}, nil
 	}
-	okResp, err := b.KillPort(2001, false)
+	okResp, err := b.KillPort(2001, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(matching CreateTime) unexpected error: %v", err)
 	}
 	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != 2001 {
 		t.Fatalf("expected KillPort to succeed when CreateTime matches, resp=%+v calls=%+v", okResp, killer.calls)
+	}
+}
+
+func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         3001,
+			ProcessName: "node.exe",
+			CreateTime:  0,
+			Category:    ports.CategoryRuntime,
+		},
+	}
+
+	scanner := &mockScanner{entries: entries}
+	killer := &mockSafeKiller{}
+	b := New(scanner, killer, config.Default(), HostHooks{})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// 1. Live inspect reports notFound (via flag or error) -> must refuse without calling killer.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{notFound: true}, nil
+	}
+	resp, err := b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(notFound flag) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(resp.Error, "not running") {
+		t.Fatalf("expected not running response, got %+v", resp)
+	}
+
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{}, errors.New("no such process")
+	}
+	resp, err = b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(notFound err) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(resp.Error, "not running") {
+		t.Fatalf("expected not running response on err, got %+v", resp)
+	}
+
+	// 2. Live inspect reports accessDenied -> must fail closed as protected.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{}, os.ErrPermission
+	}
+	resp, err = b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(accessDenied err) error: %v", err)
+	}
+	if resp.Success || resp.Error != protectedProcessError {
+		t.Fatalf("expected protected error on permission err, got %+v", resp)
+	}
+
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "node.exe", accessDenied: true}, nil
+	}
+	resp, err = b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(accessDenied flag) error: %v", err)
+	}
+	if resp.Success || resp.Error != protectedProcessError {
+		t.Fatalf("expected protected error on accessDenied flag, got %+v", resp)
+	}
+
+	// 3. Live inspect finds process name mismatch -> must refuse.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "python.exe", createTime: 1700000005000}, nil
+	}
+	resp, err = b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(name mismatch) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(strings.ToLower(resp.Error), "mismatch") {
+		t.Fatalf("expected process identity mismatch error, got %+v", resp)
+	}
+
+	if len(killer.safeCalls) != 0 || len(killer.calls) != 0 {
+		t.Fatalf("killer must not be invoked on failed live inspections, safeCalls=%+v calls=%+v", killer.safeCalls, killer.calls)
+	}
+
+	// 4. Live inspect succeeds with matching name -> uses live createTime for SafeKiller.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "NODE.EXE", createTime: 1700000005000}, nil
+	}
+	resp, err = b.KillPort(3001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(matching name) error: %v", err)
+	}
+	if !resp.Success {
+		t.Fatalf("expected success when live inspect matches, got %+v", resp)
+	}
+	if len(killer.safeCalls) != 1 || killer.safeCalls[0].opts.ExpectedCreateTime != 1700000005000 {
+		t.Fatalf("expected SafeKiller call with ExpectedCreateTime=1700000005000, got %+v", killer.safeCalls)
+	}
+}
+
+func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndNameMismatch(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         3002,
+			ProcessName: "node.exe",
+			CreateTime:  1700000002000,
+			Category:    ports.CategoryRuntime,
+		},
+	}
+
+	scanner := &mockScanner{entries: entries}
+	killer := &mockSafeKiller{}
+	b := New(scanner, killer, config.Default(), HostHooks{})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// Missing live createTime when cached CreateTime > 0 must fail closed.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "node.exe", createTime: 0}, nil
+	}
+	resp, err := b.KillPort(3002, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(missing live createTime) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(strings.ToLower(resp.Error), "cannot verify process identity") {
+		t.Fatalf("expected cannot verify process identity error, got %+v", resp)
+	}
+
+	// Name mismatch even with matching createTime must fail closed.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "python.exe", createTime: 1700000002000}, nil
+	}
+	resp, err = b.KillPort(3002, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(name mismatch) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(strings.ToLower(resp.Error), "mismatch") {
+		t.Fatalf("expected process identity mismatch error, got %+v", resp)
+	}
+
+	if len(killer.safeCalls) != 0 {
+		t.Fatalf("SafeKiller must not be invoked, got %+v", killer.safeCalls)
+	}
+}
+
+func TestKillPort_ContainerHostConfirmation(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:          5432,
+			Protocol:      ports.ProtoTCP,
+			Family:        "IPv4",
+			LocalAddr:     "127.0.0.1",
+			Status:        "LISTEN",
+			PID:           4001,
+			ProcessName:   "com.docker.backend.exe",
+			CreateTime:    1700000003000,
+			Category:      ports.CategoryContainer,
+			ContainerHost: true,
+		},
+	}
+
+	scanner := &mockScanner{entries: entries}
+	killer := &mockSafeKiller{}
+	b := New(scanner, killer, config.Default(), HostHooks{})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// 1. Cached ContainerHost blocked when confirmSensitive=false.
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "com.docker.backend.exe", createTime: 1700000003000}, nil
+	}
+	resp, err := b.KillPort(4001, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(container unconfirmed) error: %v", err)
+	}
+	if resp.Success || resp.Error != "Confirmation required to terminate Docker container host process" {
+		t.Fatalf("expected confirmation required error, got %+v", resp)
+	}
+	if len(killer.safeCalls) != 0 {
+		t.Fatalf("killer must not be called without confirmation, got %+v", killer.safeCalls)
+	}
+
+	// 2. Cached ContainerHost succeeds when confirmSensitive=true.
+	resp, err = b.KillPort(4001, false, true)
+	if err != nil {
+		t.Fatalf("KillPort(container confirmed) error: %v", err)
+	}
+	if !resp.Success || len(killer.safeCalls) != 1 || killer.safeCalls[0].pid != 4001 {
+		t.Fatalf("expected confirmed container host kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
+	}
+
+	// 3. Uncached dockerd detected via ports.IsContainerHostName(info.name).
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "dockerd", createTime: 1700000004000}, nil
+	}
+	resp, err = b.KillPort(4002, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached dockerd unconfirmed) error: %v", err)
+	}
+	if resp.Success || resp.Error != "Confirmation required to terminate Docker container host process" {
+		t.Fatalf("expected confirmation required for uncached dockerd, got %+v", resp)
+	}
+	if len(killer.safeCalls) != 1 {
+		t.Fatalf("killer must not be called for unconfirmed uncached dockerd, got %+v", killer.safeCalls)
+	}
+
+	resp, err = b.KillPort(4002, true, true)
+	if err != nil {
+		t.Fatalf("KillPort(uncached dockerd confirmed) error: %v", err)
+	}
+	if !resp.Success || len(killer.safeCalls) != 2 {
+		t.Fatalf("expected confirmed uncached dockerd kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
+	}
+	if killer.safeCalls[1].opts.Mode != process.ModeTree || killer.safeCalls[1].opts.ExpectedCreateTime != 1700000004000 {
+		t.Fatalf("unexpected SafeKiller options for dockerd: %+v", killer.safeCalls[1])
+	}
+}
+
+func TestKillPort_SafeKillerReceivesExpectedCreateTime(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        8080,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         5001,
+			ProcessName: "api.exe",
+			CreateTime:  1700000009999,
+			Category:    ports.CategoryRuntime,
+		},
+	}
+
+	scanner := &mockScanner{entries: entries}
+	killer := &mockSafeKiller{}
+	b := New(scanner, killer, config.Default(), HostHooks{})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "api.exe", createTime: 1700000009999}, nil
+	}
+
+	resp, err := b.KillPort(5001, true, false)
+	if err != nil {
+		t.Fatalf("KillPort error: %v", err)
+	}
+	if !resp.Success {
+		t.Fatalf("expected KillPort success, got %+v", resp)
+	}
+	if len(killer.calls) != 0 {
+		t.Fatalf("expected KillWithOptions instead of plain Kill, got plain calls=%+v", killer.calls)
+	}
+	if len(killer.safeCalls) != 1 {
+		t.Fatalf("expected 1 safeCall, got %d", len(killer.safeCalls))
+	}
+	if killer.safeCalls[0].pid != 5001 ||
+		killer.safeCalls[0].opts.Mode != process.ModeTree ||
+		killer.safeCalls[0].opts.ExpectedCreateTime != 1700000009999 {
+		t.Fatalf("unexpected safeKillCall: %+v", killer.safeCalls[0])
 	}
 }
 
@@ -665,5 +964,25 @@ func TestConfigLoad_PreservesNoneAndDefaultsMissingFields(t *testing.T) {
 	emptyLoaded := config.Load()
 	if emptyLoaded.Hotkey != "" || emptyLoaded.ShowAdvancedTab {
 		t.Fatalf("expected explicit empty hotkey preserved, got %+v", emptyLoaded)
+	}
+}
+
+func TestBridgeGetAppInfo(t *testing.T) {
+	b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{})
+	info := b.GetAppInfo()
+	if info.Name != "PortKill" {
+		t.Fatalf("unexpected Name: %q", info.Name)
+	}
+	if info.Version == "" {
+		t.Fatalf("expected non-empty Version")
+	}
+	if info.License != "GPL-3.0-only" {
+		t.Fatalf("unexpected License: %q", info.License)
+	}
+	if !strings.Contains(info.Copyright, "maksym-t-dev") {
+		t.Fatalf("unexpected Copyright: %q", info.Copyright)
+	}
+	if info.SourceURL != "https://github.com/maksym-t-dev/port-kill" {
+		t.Fatalf("unexpected SourceURL: %q", info.SourceURL)
 	}
 }

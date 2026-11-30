@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package bridge
 
 import (
@@ -9,9 +13,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
+	"github.com/maksym-t-dev/port-kill/internal/opener"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/sanitize"
 
 	goprocess "github.com/shirou/gopsutil/v4/process"
 )
@@ -51,6 +58,11 @@ type PortItem struct {
 	IsSystem        bool    `json:"is_system"`
 	SystemReason    string  `json:"system_reason,omitempty"`
 	ReadOnly        bool    `json:"read_only"`
+	ContainerID     string  `json:"container_id,omitempty"`
+	ContainerName   string  `json:"container_name,omitempty"`
+	ContainerImage  string  `json:"container_image,omitempty"`
+	ContainerHost   bool    `json:"container_host,omitempty"`
+	LocalURL        string  `json:"local_url,omitempty"`
 }
 
 // PortListResponse wraps the scanned port list and counts for the popover UI.
@@ -70,6 +82,13 @@ type KillResponse struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// ActionResponse describes the outcome of a UI quick-action request (opening URL or folder).
+type ActionResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // SettingsDTO represents user settings exchanged with the WebView2 settings view.
 type SettingsDTO struct {
 	Hotkey            string `json:"hotkey"`
@@ -80,7 +99,16 @@ type SettingsDTO struct {
 	HotkeyError       string `json:"hotkey_error,omitempty"`
 }
 
-// HostHooks connects the bridge to desktop host capabilities (tray, hotkey, autostart, TUI).
+// AppInfoDTO exposes static application version, license, copyright, and source metadata.
+type AppInfoDTO struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	License   string `json:"license"`
+	Copyright string `json:"copyright"`
+	SourceURL string `json:"source_url"`
+}
+
+// HostHooks connects the bridge to desktop host capabilities (tray, hotkey, autostart, TUI, quick actions).
 type HostHooks struct {
 	GetAutostart      func() (bool, error)
 	SetAutostart      func(enabled bool) error
@@ -89,6 +117,8 @@ type HostHooks struct {
 	HideWindow        func()
 	OnDevCountChanged func(devCount int)
 	SaveConfigFunc    func(cfg config.Config) error
+	OpenURL           func(rawURL string) error
+	OpenFolder        func(dir string) error
 }
 
 // Bridge exposes PortKill backend operations to the WebView2 desktop frontend.
@@ -100,6 +130,8 @@ type Bridge struct {
 	mu             sync.Mutex
 	cfg            config.Config
 	lastEntries    map[int32]ports.PortEntry
+	allowedURLs    map[string]struct{}
+	allowedFolders map[string]struct{}
 	inspectProcess processInspector
 }
 
@@ -117,12 +149,20 @@ func New(scanner ports.Scanner, killer process.Killer, cfg config.Config, hooks 
 	if hooks.SaveConfigFunc == nil {
 		hooks.SaveConfigFunc = config.Save
 	}
+	if hooks.OpenURL == nil {
+		hooks.OpenURL = opener.OpenURL
+	}
+	if hooks.OpenFolder == nil {
+		hooks.OpenFolder = opener.OpenFolder
+	}
 	return &Bridge{
 		scanner:        scanner,
 		killer:         killer,
 		hooks:          hooks,
 		cfg:            cfg,
 		lastEntries:    make(map[int32]ports.PortEntry),
+		allowedURLs:    make(map[string]struct{}),
+		allowedFolders: make(map[string]struct{}),
 		inspectProcess: defaultInspectProcess,
 	}
 }
@@ -147,7 +187,12 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 
 	b.mu.Lock()
 	cfg := b.cfg
+	b.mu.Unlock()
+
 	nextCache := make(map[int32]ports.PortEntry, len(entries))
+	nextURLs := make(map[string]struct{})
+	nextFolders := make(map[string]struct{})
+	checkedFolders := make(map[string]struct{})
 	items := make([]PortItem, 0, len(entries))
 	devCount := 0
 
@@ -159,13 +204,35 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 			devCount++
 		}
 
+		if e.Cwd != "" {
+			if _, seen := checkedFolders[e.Cwd]; !seen {
+				checkedFolders[e.Cwd] = struct{}{}
+				if cleanDir, folderErr := opener.ValidateFolder(e.Cwd); folderErr == nil {
+					nextFolders[cleanDir] = struct{}{}
+				}
+			}
+		}
+
 		if !showAll && (e.IsSystem || !listening) {
+			if listening {
+				if u := localURLForEntry(e); u != "" {
+					nextURLs[u] = struct{}{}
+				}
+			}
 			continue
 		}
 
-		items = append(items, toPortItem(e, cfg.IsFavorite(e.Port)))
+		item := toPortItem(e, cfg.IsFavorite(e.Port))
+		if item.LocalURL != "" {
+			nextURLs[item.LocalURL] = struct{}{}
+		}
+		items = append(items, item)
 	}
+
+	b.mu.Lock()
 	b.lastEntries = nextCache
+	b.allowedURLs = nextURLs
+	b.allowedFolders = nextFolders
 	b.mu.Unlock()
 
 	if b.hooks.OnDevCountChanged != nil {
@@ -180,7 +247,7 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 }
 
 // KillPort terminates a non-system process by PID (and optionally its child tree).
-func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
+func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResponse, error) {
 	if pid <= 0 || int(pid) == os.Getpid() {
 		return KillResponse{
 			Success: false,
@@ -219,61 +286,65 @@ func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 	defer cancel()
 
+	info, err := inspect(ctx, pid)
+	if info.notFound || isProcessNotFoundErr(err) {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   fmt.Sprintf("process %d is not running", pid),
+		}, nil
+	}
+	if err != nil {
+		info.accessDenied = true
+	}
+	if liveSys, _ := ports.AssessSafety(pid, info.name, info.accessDenied); liveSys {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   protectedProcessError,
+		}, nil
+	}
+
 	if hasCached {
-		if cached.CreateTime > 0 {
-			info, err := inspect(ctx, pid)
-			if err != nil {
-				if !isProcessNotFoundErr(err) {
-					if liveSys, _ := ports.AssessSafety(pid, info.name, true); liveSys {
-						return KillResponse{
-							Success: false,
-							PID:     pid,
-							Error:   protectedProcessError,
-						}, nil
-					}
-				}
-			} else if !info.notFound {
-				if info.createTime > 0 && info.createTime != cached.CreateTime {
-					return KillResponse{
-						Success: false,
-						PID:     pid,
-						Error:   fmt.Sprintf("PID %d was reused by another process; refresh the port list and try again", pid),
-					}, nil
-				}
-				if liveSys, _ := ports.AssessSafety(pid, info.name, info.accessDenied); liveSys {
-					return KillResponse{
-						Success: false,
-						PID:     pid,
-						Error:   protectedProcessError,
-					}, nil
-				}
-			}
-		}
-	} else {
-		info, err := inspect(ctx, pid)
-		liveName := info.name
-		liveAccessDenied := info.accessDenied
-		if err != nil {
-			if isProcessNotFoundErr(err) {
-				info.notFound = true
-			} else {
-				liveAccessDenied = true
-			}
-		}
-		if info.notFound {
-			return KillResponse{
-				Success: false,
-				PID:     pid,
-				Error:   fmt.Sprintf("process %d is not running", pid),
-			}, nil
-		}
-		if liveSys, _ := ports.AssessSafety(pid, liveName, liveAccessDenied); liveSys {
+		if cached.IsSystem {
 			return KillResponse{
 				Success: false,
 				PID:     pid,
 				Error:   protectedProcessError,
 			}, nil
 		}
+		if cached.CreateTime > 0 {
+			if info.createTime <= 0 {
+				return KillResponse{
+					Success: false,
+					PID:     pid,
+					Error:   fmt.Sprintf("cannot verify process identity for PID %d; refresh the port list and try again", pid),
+				}, nil
+			}
+			if info.createTime != cached.CreateTime {
+				return KillResponse{
+					Success: false,
+					PID:     pid,
+					Error:   fmt.Sprintf("PID %d was reused by another process; refresh the port list and try again", pid),
+				}, nil
+			}
+		}
+		if cached.ProcessName != "" && info.name != "" && !strings.EqualFold(cached.ProcessName, info.name) {
+			return KillResponse{
+				Success: false,
+				PID:     pid,
+				Error:   fmt.Sprintf("process identity mismatch for PID %d; refresh the port list and try again", pid),
+			}, nil
+		}
+	}
+
+	isContainerHost := (hasCached && cached.ContainerHost) || ports.IsContainerHostName(info.name)
+	if isContainerHost && !confirmSensitive {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   "Confirmation required to terminate Docker container host process",
+		}, nil
 	}
 
 	if b.killer == nil {
@@ -286,7 +357,20 @@ func (b *Bridge) KillPort(pid int32, tree bool) (KillResponse, error) {
 		mode = process.ModeTree
 	}
 
-	res := b.killer.Kill(ctx, pid, mode)
+	expectedCT := cached.CreateTime
+	if expectedCT <= 0 {
+		expectedCT = info.createTime
+	}
+
+	var res process.KillResult
+	if sk, ok := b.killer.(process.SafeKiller); ok {
+		res = sk.KillWithOptions(ctx, pid, process.KillOptions{
+			Mode:               mode,
+			ExpectedCreateTime: expectedCT,
+		})
+	} else {
+		res = b.killer.Kill(ctx, pid, mode)
+	}
 	if res.Err != nil {
 		return KillResponse{
 			Success:     false,
@@ -404,6 +488,81 @@ func (b *Bridge) HideWindow() {
 	}
 }
 
+// GetAppInfo returns application metadata (version, license, copyright, source URL) for the About view.
+func (b *Bridge) GetAppInfo() AppInfoDTO {
+	return AppInfoDTO{
+		Name:      buildinfo.AppName,
+		Version:   buildinfo.Version,
+		License:   buildinfo.License,
+		Copyright: buildinfo.Copyright,
+		SourceURL: buildinfo.SourceURL,
+	}
+}
+
+// OpenURL validates rawURL as an HTTP(S) URL in the active allowlist and opens it via the configured host hook.
+func (b *Bridge) OpenURL(rawURL string) (ActionResponse, error) {
+	validURL, err := opener.ValidateHTTPURL(rawURL)
+	if err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	b.mu.Lock()
+	_, allowlisted := b.allowedURLs[validURL]
+	b.mu.Unlock()
+
+	if validURL != buildinfo.SourceURL && !allowlisted {
+		return ActionResponse{
+			Success: false,
+			Error:   "URL is not in the active PortKill allowlist",
+		}, nil
+	}
+
+	openFn := b.hooks.OpenURL
+	if openFn == nil {
+		openFn = opener.OpenURL
+	}
+	if err := openFn(validURL); err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	return ActionResponse{
+		Success: true,
+		Message: "Opened " + validURL,
+	}, nil
+}
+
+// OpenFolder validates dir as an existing allowlisted directory and opens it via the configured host hook.
+func (b *Bridge) OpenFolder(dir string) (ActionResponse, error) {
+	cleanDir, err := opener.ValidateFolder(dir)
+	if err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	b.mu.Lock()
+	_, allowlisted := b.allowedFolders[cleanDir]
+	b.mu.Unlock()
+
+	if !allowlisted {
+		return ActionResponse{
+			Success: false,
+			Error:   "Folder is not in the active PortKill allowlist",
+		}, nil
+	}
+
+	openFn := b.hooks.OpenFolder
+	if openFn == nil {
+		openFn = opener.OpenFolder
+	}
+	if err := openFn(cleanDir); err != nil {
+		return ActionResponse{Success: false, Error: err.Error()}, nil
+	}
+
+	return ActionResponse{
+		Success: true,
+		Message: "Opened " + cleanDir,
+	}, nil
+}
+
 func cacheEntryForPID(cache map[int32]ports.PortEntry, entry ports.PortEntry) {
 	if prev, exists := cache[entry.PID]; exists {
 		if prev.IsSystem && !entry.IsSystem {
@@ -414,6 +573,9 @@ func cacheEntryForPID(cache map[int32]ports.PortEntry, entry ports.PortEntry) {
 		}
 		if prev.CreateTime > 0 && entry.CreateTime == 0 {
 			entry.CreateTime = prev.CreateTime
+		}
+		if prev.ContainerHost && !entry.ContainerHost {
+			entry.ContainerHost = true
 		}
 	}
 	cache[entry.PID] = entry
@@ -484,11 +646,25 @@ func isAccessDeniedErr(err error) bool {
 		strings.Contains(msg, "permission denied")
 }
 
+func localURLForEntry(e ports.PortEntry) string {
+	if e.Protocol != ports.ProtoTCP || !e.IsListening() {
+		return ""
+	}
+	u, err := opener.BuildPortURL(e.LocalAddr, e.Port, e.Tag, e.ProcessName, e.Cmdline)
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
 func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 	var uptimeSeconds int64
 	if e.Uptime > 0 {
 		uptimeSeconds = int64(e.Uptime.Seconds())
 	}
+
+	// Compute localURL from raw e.Cmdline before secret masking so HTTPS flags are preserved.
+	localURL := localURLForEntry(e)
 
 	return PortItem{
 		Key:             e.Key(),
@@ -500,23 +676,28 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 		Status:          e.Status,
 		PID:             e.PID,
 		PPID:            e.PPID,
-		ParentName:      e.ParentName,
-		ProcessName:     e.ProcessName,
-		Cmdline:         e.Cmdline,
-		Exe:             e.Exe,
-		Cwd:             e.Cwd,
+		ParentName:      sanitize.Text(e.ParentName),
+		ProcessName:     sanitize.Text(e.ProcessName),
+		Cmdline:         sanitize.Text(sanitize.MaskSecrets(e.Cmdline)),
+		Exe:             sanitize.Text(e.Exe),
+		Cwd:             sanitize.Text(e.Cwd),
 		CPUPercent:      e.CPUPercent,
 		MemoryRSS:       e.MemoryRSS,
 		MemoryFormatted: formatBytes(e.MemoryRSS),
 		UptimeSeconds:   uptimeSeconds,
 		UptimeFormatted: formatUptime(e.Uptime),
 		ChildrenCount:   e.ChildrenCount,
-		Tag:             e.Tag,
+		Tag:             sanitize.Text(e.Tag),
 		Category:        string(e.Category),
 		IsFavorite:      isFavorite,
 		IsSystem:        e.IsSystem,
-		SystemReason:    e.SystemReason,
+		SystemReason:    sanitize.Text(e.SystemReason),
 		ReadOnly:        e.IsSystem,
+		ContainerID:     e.ContainerID,
+		ContainerName:   sanitize.Text(e.ContainerName),
+		ContainerImage:  sanitize.Text(e.ContainerImage),
+		ContainerHost:   e.ContainerHost,
+		LocalURL:        localURL,
 	}
 }
 
