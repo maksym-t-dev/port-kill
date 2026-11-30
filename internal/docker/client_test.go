@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -684,7 +686,7 @@ func TestNewClient_PlatformDialFastFailAndUnixIntegration(t *testing.T) {
 		return
 	}
 
-	sockPath := filepath.Join(t.TempDir(), "docker.sock")
+	sockPath := newShortUnixSocketPath(t, "", "/tmp")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix socket: %v", err)
@@ -709,6 +711,63 @@ func TestNewClient_PlatformDialFastFailAndUnixIntegration(t *testing.T) {
 	info, ok := got[ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 8090, HostIP: "127.0.0.1"}]
 	if !ok || info.Name != "unix-test" {
 		t.Fatalf("unexpected unix lookup result: %#v", got)
+	}
+}
+
+func newShortUnixSocketPath(t *testing.T, primaryBase, fallbackBase string) string {
+	t.Helper()
+
+	dir, err := os.MkdirTemp(primaryBase, "pkd-*")
+	if err != nil {
+		t.Fatalf("create primary unix socket temp dir: %v", err)
+	}
+	sockPath := filepath.Join(dir, "d.sock")
+	if len(sockPath) >= 96 {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp(fallbackBase, "pkd-*")
+		if err != nil {
+			t.Fatalf("create fallback unix socket temp dir: %v", err)
+		}
+		sockPath = filepath.Join(dir, "d.sock")
+	}
+	if len(sockPath) >= 96 {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("unix socket path still too long (%d bytes): %s", len(sockPath), sockPath)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(dir)
+	})
+	return sockPath
+}
+
+func TestShortUnixSocketPathFallback(t *testing.T) {
+	primaryBase := filepath.Join(t.TempDir(), strings.Repeat("a", 95))
+	if err := os.MkdirAll(primaryBase, 0o755); err != nil {
+		t.Fatalf("create long primaryBase: %v", err)
+	}
+	if len(primaryBase) < 100 {
+		t.Fatalf("expected primaryBase length >= 100, got %d (%s)", len(primaryBase), primaryBase)
+	}
+
+	fallbackBase := "/tmp"
+	if runtime.GOOS == "windows" {
+		fallbackBase = ""
+	}
+
+	sockPath := newShortUnixSocketPath(t, primaryBase, fallbackBase)
+	if len(sockPath) >= 96 {
+		t.Fatalf("expected fallback sockPath length < 96, got %d (%s)", len(sockPath), sockPath)
+	}
+	if strings.HasPrefix(sockPath, primaryBase) {
+		t.Fatalf("expected fallback away from primaryBase %q, got %q", primaryBase, sockPath)
+	}
+
+	entries, err := os.ReadDir(primaryBase)
+	if err != nil {
+		t.Fatalf("read primaryBase: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected primaryBase to have 0 leftover entries, got %d", len(entries))
 	}
 }
 

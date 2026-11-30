@@ -181,20 +181,25 @@ func TestCheckSPDXHeaders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
-		lines := strings.Split(string(raw), "\n")
-		if len(lines) < 6 {
-			t.Fatalf("%s unexpectedly short (%d lines)", rel, len(lines))
-		}
-		if !strings.HasPrefix(lines[0], "//go:build ") {
-			t.Fatalf("%s line 1 = %q, want //go:build directive preserved on line 1", rel, lines[0])
-		}
-		if lines[1] != "" {
-			t.Fatalf("%s line 2 = %q, want blank line after //go:build", rel, lines[1])
-		}
-		if lines[2] != "// SPDX-License-Identifier: GPL-3.0-only" {
-			t.Fatalf("%s line 3 = %q, want SPDX header line", rel, lines[2])
-		}
+		assertBuildTagAndSPDXLines(t, rel, string(raw))
 	}
+
+	t.Run("CRLF build-tagged file preserves order and passes checkSPDXHeaders", func(t *testing.T) {
+		tmp := t.TempDir()
+		crlfGoPath := filepath.Join(tmp, "crlf_windows.go")
+		crlfGoContent := "//go:build windows\r\n\r\n// SPDX-License-Identifier: GPL-3.0-only\r\n// Copyright (C) 2026 Maksym (maksym-t-dev)\r\n// See LICENSE and NOTICE for license details and additional terms.\r\n\r\npackage crlf\r\n"
+		writeTestFile(t, crlfGoPath, crlfGoContent)
+		writeTestFile(t, filepath.Join(tmp, "crlf.ts"), "// SPDX-License-Identifier: GPL-3.0-only\r\nexport const crlf = true;\r\n")
+
+		if err := checkSPDXHeaders(tmp); err != nil {
+			t.Fatalf("expected CRLF temp dir to pass checkSPDXHeaders, got: %v", err)
+		}
+		raw, err := os.ReadFile(crlfGoPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", crlfGoPath, err)
+		}
+		assertBuildTagAndSPDXLines(t, "crlf_windows.go", string(raw))
+	})
 
 	t.Run("valid temp dir with build tag and ignored dirs", func(t *testing.T) {
 		tmp := t.TempDir()
@@ -223,6 +228,30 @@ func TestCheckSPDXHeaders(t *testing.T) {
 			t.Fatalf("error should list both offending files, got: %v", err)
 		}
 	})
+}
+
+func assertBuildTagAndSPDXLines(t *testing.T, label, content string) {
+	t.Helper()
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(lines) < 6 {
+		t.Fatalf("%s unexpectedly short (%d lines)", label, len(lines))
+	}
+	if !strings.HasPrefix(lines[0], "//go:build ") {
+		t.Fatalf("%s line 1 = %q, want //go:build directive preserved on line 1", label, lines[0])
+	}
+	if lines[1] != "" {
+		t.Fatalf("%s line 2 = %q, want blank line after //go:build", label, lines[1])
+	}
+	if lines[2] != "// SPDX-License-Identifier: GPL-3.0-only" {
+		t.Fatalf("%s line 3 = %q, want SPDX header line", label, lines[2])
+	}
+}
+
+func TestCheckRepoFiles(t *testing.T) {
+	if err := checkRepoFiles(filepath.Join("..", "..")); err != nil {
+		t.Fatalf("checkRepoFiles(repoRoot) failed: %v", err)
+	}
 }
 
 func TestMPL20ExhibitBAndRenderNotice(t *testing.T) {
@@ -321,15 +350,45 @@ func TestGoStdlibAttributionAndAudit(t *testing.T) {
 		t.Fatalf("expected fallback text to reference Go version and BSD-3-Clause, got: %+v", fallback.Texts)
 	}
 
-	entries, err := audit(filepath.Join("..", ".."), false)
+	tmpRoot := t.TempDir()
+	tmpCache := t.TempDir()
+	t.Setenv("GOMODCACHE", tmpCache)
+
+	writeTestFile(t, filepath.Join(tmpRoot, "LICENSE"), "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "NOTICE"), "PortKill\nLicense: GPL-3.0-only\nRepository: https://github.com/maksym-t-dev/port-kill\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "CONTRIBUTING.md"), "All contributions are licensed under GPL-3.0-only.\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "README.md"), "# PortKill\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "internal", "buildinfo", "buildinfo.go"), "// SPDX-License-Identifier: GPL-3.0-only\npackage buildinfo\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "frontend", "package.json"), `{"license":"GPL-3.0-only"}`)
+	writeTestFile(t, filepath.Join(tmpRoot, "frontend", "package-lock.json"), `{
+  "packages": {
+    "node_modules/react": {
+      "version": "19.0.0",
+      "license": "MIT",
+      "dev": false
+    }
+  }
+}
+`)
+	writeTestFile(t, filepath.Join(tmpRoot, "go.mod"), "module example.com/app\n\ngo 1.26.0\n\nrequire example.com/mitmod v1.0.0\n")
+	writeTestFile(t, filepath.Join(tmpCache, "example.com", "mitmod@v1.0.0", "LICENSE"), "MIT License\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in the Software without restriction.\n")
+
+	entries, err := audit(tmpRoot, false)
 	if err != nil {
 		t.Fatalf("audit() failed: %v", err)
 	}
+
+	categories := make(map[string]bool)
 	foundStdlib := false
 	for _, e := range entries {
+		categories[e.Category] = true
 		if e.Category == "Go Standard Library" && e.Name == "Go Standard Library" && e.License == "BSD-3-Clause" {
 			foundStdlib = true
-			break
+		}
+	}
+	for _, wantCat := range []string{"Go Module", "Go Standard Library", "Frontend Runtime (npm)"} {
+		if !categories[wantCat] {
+			t.Fatalf("audit() entries missing category %q; got entries: %+v", wantCat, entries)
 		}
 	}
 	if !foundStdlib {
@@ -340,6 +399,69 @@ func TestGoStdlibAttributionAndAudit(t *testing.T) {
 	if !strings.Contains(rendered, "Component: Go Standard Library") || !strings.Contains(rendered, "Category:  Go Standard Library") {
 		t.Fatalf("rendered THIRD_PARTY_LICENSES missing Go Standard Library section")
 	}
+}
+
+func TestCheckGoModulesFixtures(t *testing.T) {
+	t.Run("missing module in GOMODCACHE fails", func(t *testing.T) {
+		tmpRepo := t.TempDir()
+		tmpCache := t.TempDir()
+		t.Setenv("GOMODCACHE", tmpCache)
+
+		writeTestFile(t, filepath.Join(tmpRepo, "go.mod"), "module example.com/app\n\ngo 1.26.0\n\nrequire example.com/missing v1.0.0\n")
+
+		_, err := checkGoModules(tmpRepo)
+		if err == nil {
+			t.Fatalf("expected checkGoModules to fail when module is missing from GOMODCACHE")
+		}
+		if !strings.Contains(err.Error(), "not found in GOMODCACHE") || !strings.Contains(err.Error(), "go mod download") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("webview2 embedded SDK and go-localereader README fallback", func(t *testing.T) {
+		tmpRepo := t.TempDir()
+		tmpCache := t.TempDir()
+		t.Setenv("GOMODCACHE", tmpCache)
+
+		writeTestFile(t, filepath.Join(tmpRepo, "go.mod"), `module example.com/app
+
+go 1.26.0
+
+require (
+	github.com/jchv/go-webview2 v0.0.0-test
+	github.com/mattn/go-localereader v0.0.1
+)
+`)
+		webviewDir := filepath.Join(tmpCache, "github.com", "jchv", "go-webview2@v0.0.0-test")
+		writeTestFile(t, filepath.Join(webviewDir, "LICENSE"), "MIT License\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in the Software without restriction.\n")
+		writeTestFile(t, filepath.Join(webviewDir, "webviewloader", "sdk", "LICENSE.txt"), "Redistribution and use in source and binary forms, with or without modification, are permitted:\n1. Redistributions of source code must retain the above copyright notice.\n2. Redistributions in binary form must reproduce the above copyright notice.\n3. Neither the name of the copyright holder nor contributors may be used to endorse or promote products derived from this software without specific prior written permission.\n")
+
+		localeDir := filepath.Join(tmpCache, "github.com", "mattn", "go-localereader@v0.0.1")
+		writeTestFile(t, filepath.Join(localeDir, "README.md"), "# go-localereader\n\n## License\n\nMIT\n")
+
+		entries, err := checkGoModules(tmpRepo)
+		if err != nil {
+			t.Fatalf("checkGoModules() failed: %v", err)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("expected 3 entries, got %d: %+v", len(entries), entries)
+		}
+
+		var foundWebview, foundSDK, foundLocale bool
+		for _, e := range entries {
+			switch {
+			case e.Category == "Go Module" && e.Name == "github.com/jchv/go-webview2" && e.Version == "v0.0.0-test" && e.License == "MIT":
+				foundWebview = true
+			case e.Category == "Embedded Native SDK" && strings.Contains(e.Name, "WebView2 SDK") && e.Version == "v0.0.0-test" && e.License == "BSD-3-Clause":
+				foundSDK = true
+			case e.Category == "Go Module" && e.Name == "github.com/mattn/go-localereader" && e.Version == "v0.0.1" && e.License == "MIT":
+				foundLocale = true
+			}
+		}
+		if !foundWebview || !foundSDK || !foundLocale {
+			t.Fatalf("unexpected entries (foundWebview=%v, foundSDK=%v, foundLocale=%v): %+v", foundWebview, foundSDK, foundLocale, entries)
+		}
+	})
 }
 
 func writeTestFile(t *testing.T, path, content string) {
