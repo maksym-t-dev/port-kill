@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import (
@@ -177,6 +181,7 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 
 	metaCache := make(map[int32]procMeta)
 	updatedProcs := make(map[int32]*cachedProc)
+	liveConnPIDs := make(map[int32]bool)
 	seenSockets := make(map[string]struct{})
 	entries := make([]PortEntry, 0, len(conns))
 
@@ -188,6 +193,10 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 		proto, ok := socketProtocol(c.Type)
 		if !ok {
 			continue
+		}
+
+		if c.Pid > 0 {
+			liveConnPIDs[c.Pid] = true
 		}
 
 		status := normalizeSocketStatus(proto, c.Status, c.Raddr)
@@ -262,7 +271,7 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 	}
 	applyContainerEnrichment(entries, published)
 
-	s.commitCache(snapshot, updatedProcs)
+	s.commitCache(snapshot, updatedProcs, liveConnPIDs)
 	committed = true
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -309,7 +318,7 @@ func (s *GopsutilScanner) restoreSnapshot(snapshot map[int32]*cachedProc) {
 	}
 }
 
-func (s *GopsutilScanner) commitCache(snapshot, updatedProcs map[int32]*cachedProc) {
+func (s *GopsutilScanner) commitCache(snapshot, updatedProcs map[int32]*cachedProc, liveConnPIDs map[int32]bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -340,6 +349,12 @@ func (s *GopsutilScanner) commitCache(snapshot, updatedProcs map[int32]*cachedPr
 
 	for pid, snap := range snapshot {
 		if _, alive := updatedProcs[pid]; alive {
+			continue
+		}
+		if liveConnPIDs[pid] {
+			if cur, ok := s.procs[pid]; ok && cur != nil && cur.proc == nil && snap != nil && snap.proc != nil && cur.createTime == snap.createTime {
+				cur.proc = snap.proc
+			}
 			continue
 		}
 		if cur, ok := s.procs[pid]; ok && cur != nil {
@@ -400,7 +415,7 @@ func applyContainerEnrichment(entries []PortEntry, published map[ContainerPortKe
 			}
 		}
 
-		if isContainerHostProcess(e.ProcessName) && (e.Category == CategoryContainer || matched) {
+		if IsContainerHostName(e.ProcessName) && (e.Category == CategoryContainer || matched) {
 			e.ContainerHost = true
 		}
 	}
@@ -439,17 +454,7 @@ func isContainerRuntimeProcess(procName string) bool {
 		return true
 	}
 	switch base {
-	case "docker-proxy", "wslrelay", "vpnkit", "gvproxy", "orbstack", "lima", "colima", "rootlesskit", "dockerd":
-		return true
-	default:
-		return false
-	}
-}
-
-func isContainerHostProcess(procName string) bool {
-	base := normalizeProcName(procName)
-	switch base {
-	case "com.docker.backend", "com.docker.vpnkit", "wslrelay", "dockerd", "orbstack", "gvproxy", "lima", "colima", "rootlesskit":
+	case "docker-proxy", "wslrelay", "vpnkit", "gvproxy", "orbstack", "lima", "limactl", "colima", "podman", "rootlesskit", "dockerd":
 		return true
 	default:
 		return false
@@ -477,16 +482,20 @@ func inspectProcess(
 	var ctErr error
 
 	if cached != nil {
-		// Probe fresh CreateTime because goprocess.Process.CreateTimeWithContext memoizes internally.
-		probe := procsByPID[pid]
-		if probe == nil {
-			probe = &goprocess.Process{Pid: pid}
-		}
-		ct, ctErr = ops.createTime(ctx, probe)
-		if cached.createTime > 0 && (ctErr != nil || ct != cached.createTime) {
+		if cached.createTime <= 0 {
 			cached = nil
 		} else {
-			p = cached.proc
+			// Probe fresh CreateTime because goprocess.Process.CreateTimeWithContext memoizes internally.
+			probe := procsByPID[pid]
+			if probe == nil {
+				probe = &goprocess.Process{Pid: pid}
+			}
+			ct, ctErr = ops.createTime(ctx, probe)
+			if ctErr != nil || ct != cached.createTime {
+				cached = nil
+			} else {
+				p = cached.proc
+			}
 		}
 	}
 
@@ -559,7 +568,7 @@ func inspectProcess(
 			meta.username = user
 		}
 
-		meta.accessDenied = detectAccessDenied(nameErr, cmdErr, exeErr, meta.cmdline, meta.exe)
+		meta.accessDenied = detectAccessDenied(ctErr, nameErr, cmdErr, exeErr, meta.cmdline, meta.exe)
 	}
 
 	if cwd, err := ops.cwd(ctx, p); err == nil {
@@ -625,8 +634,8 @@ func collectDescendantPIDs(rootPID int32, childrenByPPID map[int32][]int32) []in
 	return descendants
 }
 
-func detectAccessDenied(nameErr, cmdErr, exeErr error, cmdline, exe string) bool {
-	if isAccessDeniedErr(nameErr) || isAccessDeniedErr(cmdErr) || isAccessDeniedErr(exeErr) {
+func detectAccessDenied(ctErr, nameErr, cmdErr, exeErr error, cmdline, exe string) bool {
+	if isAccessDeniedErr(ctErr) || isAccessDeniedErr(nameErr) || isAccessDeniedErr(cmdErr) || isAccessDeniedErr(exeErr) {
 		return true
 	}
 	if nameErr != nil && (cmdErr != nil || (cmdline == "" && exe == "")) {

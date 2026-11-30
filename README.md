@@ -3,7 +3,7 @@
 [![CI](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml/badge.svg)](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml)
 ![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555555)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
 **PortKill** is a fast, local port and process manager written in Go. Find what is occupying `:3000`, inspect the process command line and child tree, and terminate it cleanly — from a one-liner CLI, an interactive terminal UI ([Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss](https://github.com/charmbracelet/lipgloss)), or a native Windows System Tray popover.
 
@@ -23,7 +23,7 @@
 
 - **Quick CLI Mode** — kill processes by port (`portkill 3000`, `portkill 3000 8080`, `portkill :3000`), tree-kill with children (`-t`), force-kill (`-f`), wait for a port (`portkill wait 3000`), or list active sockets (`portkill ls`, `portkill ls --json`).
 - **Interactive TUI (`portkill`)** — live auto-refresh, live substring filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), quick actions (`o` open URL, `O` open CWD, `y` copy URL, `Y` copy cmdline), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
-- **Smart Service, Docker & Kubernetes Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Go`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.), enriches published Docker ports via the local Docker Engine socket/pipe (`Docker: <container>` with container image/ID, non-blocking cache & backoff), and parses `kubectl port-forward` targets (`k8s: <target> (<ns>)`) without exposing secret flags.
+- **Smart Service, Docker & Kubernetes Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Nginx`, `Caddy`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.), enriches published Docker ports via the local Docker Engine socket/pipe (`Docker: <container>` with container image/ID, non-blocking cache & backoff), and parses `kubectl port-forward` targets (`k8s: <target> (<ns>)`) without exposing secret flags.
 - **Instant Kill & Tree-Kill** — kill a single process (`x`) or recursively terminate its entire descendant tree (`X` / `-t`) so wrappers like `npm run dev`, `pnpm`, or `concurrently` leave no orphan processes behind.
   - On **macOS / Linux**, standard kill sends graceful `SIGTERM` first and escalates to `SIGKILL` after 600 ms if the process does not exit (`-f` sends `SIGKILL` immediately).
   - On **Windows**, termination uses `TerminateProcess`.
@@ -42,7 +42,7 @@
 - **CLI / TUI (all OS):** [Go 1.26+](https://go.dev/dl/)
 - **Windows System Tray + Popover (Windows only):**
   - [Go 1.26+](https://go.dev/dl/)
-  - [Node.js 20+](https://nodejs.org/) (with `npm`) to build the embedded UI bundle
+  - [Node.js 22+](https://nodejs.org/) (with `npm`) to build the embedded UI bundle
   - [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on Windows 11 and most Windows 10 installations)
 
 ---
@@ -154,14 +154,18 @@ portkill wait -p 5432 --host 127.0.0.1 -i 250ms -q
 portkill ls                      # Table of listening ports
 portkill ls 5173                 # Filter by port, process name, or tag
 portkill ls -p node -a           # Filter + include all socket states (ESTABLISHED, CONNECTED, etc.)
-portkill ls --json               # Machine-readable JSON output (alias: portkill list)
+portkill ls --json               # Machine-readable JSON output (alias: portkill list; secret flags/tokens masked)
+portkill ls --json --show-secrets # Include unmasked secret values, tokens, and passwords in command lines
 
 # Help & version
 portkill --help
-portkill version                 # Prints: portkill v0.3.0
+portkill wait --help             # Show wait subcommand flags and defaults
+portkill version                 # Prints version, copyright, license, and source URL
 ```
 
 > **Important distinction:** `portkill -p 3000` (without `-t`, `-f`, or `-y`) launches the **TUI** pre-filtered to `3000`. To kill via `-p`, combine it with a kill flag (`portkill -p 3000 -t`) or use `portkill kill -p 3000` / `portkill 3000`.
+>
+> **Secret masking:** By default, `portkill ls`, `portkill ls --json`, the TUI Inspector / `Y`, and the Windows Popover mask secret values, tokens, and passwords in process command lines (`***`). Pass `--show-secrets` to `portkill ls` (for example, `portkill ls --show-secrets` or `portkill ls --json --show-secrets`) when unmasked command lines are required.
 
 ### Interactive TUI Keyboard Shortcuts
 
@@ -177,9 +181,9 @@ portkill version                 # Prints: portkill v0.3.0
 | `c` | Clear multi-select |
 | `l` | Toggle `LISTEN` only vs `ALL` connections |
 | `s` | Cycle sort order (Port / CPU / Memory / PID) |
-| `Tab` / `Enter` | Toggle Process Inspector panel (`Cmdline`, `CWD`, `PPID`, children, Docker container) |
+| `Tab` / `Enter` | Toggle Process Inspector panel (`Cmdline` with secrets masked, `CWD`, `PPID`, children, Docker container) |
 | `o` / `O` | Open local `http(s)://...` URL in default browser / open process `CWD` folder |
-| `y` / `Y` | Copy local URL / copy command line (OS clipboard with OSC 52 fallback) |
+| `y` / `Y` | Copy local URL / copy masked command line (OS clipboard with OSC 52 fallback) |
 | `r` | Force immediate refresh |
 | `t` | Cycle theme (`tokyo-night` → `catppuccin` → `nord`) and save to config |
 | `?` | Show full help overlay |
@@ -192,7 +196,7 @@ portkill version                 # Prints: portkill v0.3.0
   - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, shared Docker host daemons, and IDEs.
   - **Advanced** — shows all active sockets with strict read-only protection (`🔒 Protected OS`) for Windows system processes.
   - **Settings** — configure global hotkey, theme, refresh interval, Windows autostart, and Advanced tab visibility.
-- **Popover inspector & shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (`Container` metadata + quick action buttons: `Open`, `Folder`, `Copy URL`, `Copy Cmd`, `Copy PID`).
+- **Popover inspector & shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (masked command line, `Container` metadata + quick action buttons: `Open`, `Folder`, `Copy URL`, `Copy Cmd`, `Copy PID`).
 
 ---
 
@@ -221,7 +225,7 @@ Default configuration:
 
 | Field | Scope | Notes |
 |---|---|---|
-| `refresh_interval_ms` | TUI & Tray | Auto-refresh interval in milliseconds (minimum clamped to `500`). |
+| `refresh_interval_ms` | TUI & Tray | Auto-refresh interval in milliseconds (values `< 500` reset to `1500` on load; UI settings and runtime polling clamp to `>= 500`). |
 | `default_listen_only` | TUI | Start TUI showing only listening sockets (`true`) or all connections (`false`). |
 | `theme` | TUI & Tray | `"tokyo-night"`, `"catppuccin"`, or `"nord"`. |
 | `favorite_ports` | TUI & Tray | Ports highlighted with a star (`★`). |
@@ -279,4 +283,8 @@ vhs demo/portkill.tape
 
 ## License
 
-[MIT](LICENSE)
+PortKill (CLI, TUI, Windows System Tray, and embedded frontend) is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
+
+Additional attribution and origin terms under GPL-3.0 Section 7, along with the narrow permission for bundling the BSD-3-Clause Microsoft WebView2 SDK loader (`WebView2Loader.dll`) in Windows tray binaries, are documented in [NOTICE](NOTICE). Official binary release archives bundle `THIRD_PARTY_LICENSES.txt`, which covers third-party Go modules, the Go Standard Library, the Microsoft WebView2 SDK, and frontend runtime packages. Compiled binaries and UI overlays display `No warranty. Redistributable under GPL-3.0-only.`
+
+Contributions are accepted under the same license policy — see [CONTRIBUTING.md](CONTRIBUTING.md).

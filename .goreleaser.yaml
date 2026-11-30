@@ -2,12 +2,19 @@ version: 2
 
 project_name: portkill
 
+before:
+  hooks:
+    - go vet ./...
+    - go run ./scripts/licenses --check --require-node-modules --out build/THIRD_PARTY_LICENSES.txt
+
 builds:
   - id: portkill
     main: ./cmd/portkill
     binary: portkill
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -16,20 +23,22 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - "-s -w -X github.com/maksym-t-dev/port-kill/internal/cli.Version={{.Version}}"
+      - "-s -w -X github.com/maksym-t-dev/port-kill/internal/buildinfo.Version={{.Version}}"
 
   - id: portkill-tray
     main: ./cmd/portkill-tray
     binary: portkill-tray
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - windows
     goarch:
       - amd64
       - arm64
     ldflags:
-      - "-s -w -H=windowsgui"
+      - "-s -w -H=windowsgui -X github.com/maksym-t-dev/port-kill/internal/buildinfo.Version={{.Version}}"
 
 archives:
   - id: default
@@ -46,6 +55,10 @@ archives:
     files:
       - README.md
       - LICENSE
+      - NOTICE
+      - src: build/THIRD_PARTY_LICENSES.txt
+        dst: .
+        strip_parent: true
 
 checksum:
   name_template: "checksums.txt"

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package tui
 
 import (
@@ -68,6 +72,15 @@ func TestActionOpenBrowserTCPAndUDP(t *testing.T) {
 			PID:         1003,
 			ProcessName: "weird",
 		},
+		{
+			Port:        5432,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "ESTABLISHED",
+			PID:         1004,
+			ProcessName: "psql",
+		},
 	}
 
 	app, _ := setupActionApp(entries)
@@ -111,6 +124,20 @@ func TestActionOpenBrowserTCPAndUDP(t *testing.T) {
 	}
 	if app.toastLevel != toastWarning || app.toastText != "Open URL requires a TCP port" {
 		t.Fatalf("expected UDP warning toast, got level=%v text=%q", app.toastLevel, app.toastText)
+	}
+
+	// Move to ESTABLISHED TCP :5432 -> must NOT call openURL, shows warning toast
+	app.Update(runeKey('j'))
+	if cur, ok := app.currentEntry(); !ok || cur.Port != 5432 {
+		t.Fatalf("expected cursor on port 5432, got %+v", cur)
+	}
+	before = len(openedURLs)
+	runAction(t, app, runeKey('o'))
+	if len(openedURLs) != before {
+		t.Fatalf("expected openURL not to be called for ESTABLISHED TCP port, got calls=%v", openedURLs)
+	}
+	if app.toastLevel != toastWarning || app.toastText != "Open URL requires a listening TCP port" {
+		t.Fatalf("expected non-listening TCP warning toast, got level=%v text=%q", app.toastLevel, app.toastText)
 	}
 
 	// Move to TCP :9000 with invalid addr -> BuildPortURL fails -> warning toast, no openURL call
@@ -220,6 +247,14 @@ func TestActionCopyURLAndCmd(t *testing.T) {
 			PID:         1004,
 			ProcessName: "udp.exe",
 		},
+		{
+			Port:        6379,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			Status:      "ESTABLISHED",
+			PID:         1005,
+			ProcessName: "redis-cli",
+		},
 	}
 
 	app, _ := setupActionApp(entries)
@@ -294,6 +329,57 @@ func TestActionCopyURLAndCmd(t *testing.T) {
 	}
 	if app.toastLevel != toastWarning {
 		t.Fatalf("expected warning toast on UDP y, got level=%v text=%q", app.toastLevel, app.toastText)
+	}
+
+	// y on ESTABLISHED TCP :6379 -> warning toast, no clipboard call
+	app.Update(runeKey('j'))
+	if cur, ok := app.currentEntry(); !ok || cur.Port != 6379 {
+		t.Fatalf("expected cursor on port 6379, got %+v", cur)
+	}
+	before = len(copied)
+	runAction(t, app, runeKey('y'))
+	if len(copied) != before {
+		t.Fatalf("expected no copyClipboard call on ESTABLISHED TCP port")
+	}
+	if app.toastLevel != toastWarning || app.toastText != "Copy URL requires a listening TCP port" {
+		t.Fatalf("expected warning toast on ESTABLISHED TCP y, got level=%v text=%q", app.toastLevel, app.toastText)
+	}
+}
+
+func TestActionCopyCmdMasksSecretsAndStripsANSI(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         1001,
+			ProcessName: "node.exe",
+			Cmdline:     "node server.js --token=secret99 --password \"my pass\" --database-url postgres://svc:dbpass@127.0.0.1:5432/app --port=3000\x1b]0;EvilTitle\x07",
+		},
+	}
+
+	app, _ := setupActionApp(entries)
+	var copied []string
+	app.copyClipboard = func(text string) error {
+		copied = append(copied, text)
+		return nil
+	}
+
+	runAction(t, app, runeKey('Y'))
+	if len(copied) != 1 {
+		t.Fatalf("expected 1 copied cmdline, got %d", len(copied))
+	}
+	got := copied[0]
+	for _, forbidden := range []string{"secret99", "my pass", "dbpass", "\x1b", "EvilTitle"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("expected %q to be masked/stripped in copied command line, got %q", forbidden, got)
+		}
+	}
+	for _, want := range []string{"--token=***", `--password "***"`, "postgres://svc:***@127.0.0.1:5432/app", "--port=3000"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in copied command line, got %q", want, got)
+		}
 	}
 }
 

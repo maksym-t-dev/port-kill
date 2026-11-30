@@ -1,11 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 import type {
   ActionResponse,
+  AppInfoDTO,
   KillResponse,
   PortItem,
   PortListResponse,
   PortTab,
   SettingsDTO,
 } from "./types";
+
+export const DEFAULT_APP_INFO: AppInfoDTO = {
+  name: "PortKill",
+  version: "0.3.0",
+  license: "GPL-3.0-only",
+  copyright: "Copyright (C) 2026 Maksym (maksym-t-dev)",
+  source_url: "https://github.com/maksym-t-dev/port-kill",
+};
 
 const MOCK_ITEMS: PortItem[] = [
   {
@@ -245,9 +258,13 @@ export async function listPorts(tab: PortTab): Promise<PortListResponse> {
   };
 }
 
-export async function killPort(pid: number, tree: boolean): Promise<KillResponse> {
+export async function killPort(
+  pid: number,
+  tree: boolean,
+  confirmSensitive = false
+): Promise<KillResponse> {
   if (window.pkKillPort) {
-    return window.pkKillPort(pid, tree);
+    return window.pkKillPort(pid, tree, Boolean(confirmSensitive));
   }
   const target = mockItems.find((item) => item.pid === pid);
   if (!target) {
@@ -264,6 +281,14 @@ export async function killPort(pid: number, tree: boolean): Promise<KillResponse
       pid,
       killed_count: 0,
       error: "Protected OS process cannot be terminated",
+    };
+  }
+  if (target.container_host && !confirmSensitive) {
+    return {
+      success: false,
+      pid,
+      killed_count: 0,
+      error: "Confirmation required to terminate Docker container host process",
     };
   }
   const killedCount = tree ? 1 + target.children_count : 1;
@@ -294,6 +319,20 @@ export async function saveSettings(req: SettingsDTO): Promise<SettingsDTO> {
     hotkey_error: undefined,
   };
   return { ...mockSettings };
+}
+
+export async function getAppInfo(): Promise<AppInfoDTO> {
+  if (window.pkGetAppInfo) {
+    try {
+      const info = await window.pkGetAppInfo();
+      if (info && info.version && info.source_url) {
+        return info;
+      }
+    } catch {
+      // Fall back to static defaults if bridge call fails
+    }
+  }
+  return { ...DEFAULT_APP_INFO };
 }
 
 export async function openTUI(): Promise<boolean> {

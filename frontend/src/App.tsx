@@ -1,5 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  DEFAULT_APP_INFO,
+  getAppInfo,
   getSettings,
   hideWindow,
   isWebViewBridge,
@@ -17,6 +23,7 @@ import { SearchBar } from "./components/SearchBar";
 import { SettingsView } from "./components/SettingsView";
 import type {
   ActiveTab,
+  AppInfoDTO,
   PortItem,
   PortTab,
   SettingsDTO,
@@ -61,10 +68,11 @@ export const App: React.FC = () => {
   const [listError, setListError] = useState<string | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [killingPid, setKillingPid] = useState<number | null>(null);
+  const [killingPids, setKillingPids] = useState<Set<number>>(() => new Set());
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [settings, setSettings] = useState<SettingsDTO>(DEFAULT_SETTINGS);
+  const [appInfo, setAppInfo] = useState<AppInfoDTO>(DEFAULT_APP_INFO);
   const [previewTheme, setPreviewTheme] = useState<ThemeName | null>(null);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -76,6 +84,9 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const activeTabRef = useRef<ActiveTab>(activeTab);
   activeTabRef.current = activeTab;
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
   const isWindowVisibleRef = useRef<boolean>(isWindowVisible);
   isWindowVisibleRef.current = isWindowVisible;
   const requestIdRef = useRef(0);
@@ -87,13 +98,23 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute("data-theme", activeTheme);
   }, [activeTheme]);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = useCallback(
     (kind: ToastState["kind"], message: string) => {
-      if (toastTimerRef.current) {
+      if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
       setToast({ id: Date.now(), kind, message });
       toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
         setToast(null);
       }, 3200);
     },
@@ -140,12 +161,20 @@ export const App: React.FC = () => {
       getSettings()
         .then((dto) => {
           setSettings(dto);
+          setPreviewTheme(null);
         })
         .catch(() => {
-          // Keep defaults if settings fetch fails
+          setPreviewTheme(null);
         });
     };
     refreshSettings();
+    getAppInfo()
+      .then((info) => {
+        setAppInfo(info);
+      })
+      .catch(() => {
+        // Keep static defaults if app info fetch fails
+      });
 
     const onShown = () => {
       refreshSettings();
@@ -238,6 +267,20 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Prevent drag-and-drop file navigation in WebView2
+  useEffect(() => {
+    const preventDragNav = (e: DragEvent) => {
+      e.preventDefault();
+    };
+
+    window.addEventListener("dragover", preventDragNav);
+    window.addEventListener("drop", preventDragNav);
+    return () => {
+      window.removeEventListener("dragover", preventDragNav);
+      window.removeEventListener("drop", preventDragNav);
+    };
+  }, []);
+
   // If advanced tab gets disabled while viewing it, switch back to dev
   useEffect(() => {
     if (!settings.show_advanced_tab && activeTab === "advanced") {
@@ -295,19 +338,22 @@ export const App: React.FC = () => {
       return;
     }
 
-    setKillingPid(item.pid);
+    setKillingPids((prev) => {
+      const next = new Set(prev);
+      next.add(item.pid);
+      return next;
+    });
     try {
-      const res = await killPort(item.pid, tree);
+      const res = await killPort(item.pid, tree, Boolean(item.container_host));
       if (res.success) {
         const fallbackMsg = tree
           ? `Stopped ${item.process_name} tree (${res.killed_count})`
           : `Stopped ${item.process_name} (:${item.port})`;
         showToast("success", res.message || fallbackMsg);
-        if (expandedKey === item.key) {
-          setExpandedKey(null);
-        }
-        if (activeTab !== "settings") {
-          await fetchPorts(activeTab);
+        setExpandedKey((prev) => (prev === item.key ? null : prev));
+        const currentTab = activeTabRef.current;
+        if (currentTab !== "settings") {
+          await fetchPorts(currentTab);
         }
       } else {
         showToast("error", res.error || "Failed to terminate process");
@@ -316,7 +362,12 @@ export const App: React.FC = () => {
       const msg = err instanceof Error ? err.message : "Kill request failed";
       showToast("error", msg);
     } finally {
-      setKillingPid(null);
+      setKillingPids((prev) => {
+        if (!prev.has(item.pid)) return prev;
+        const next = new Set(prev);
+        next.delete(item.pid);
+        return next;
+      });
     }
   };
 
@@ -415,9 +466,11 @@ export const App: React.FC = () => {
         {activeTab === "settings" ? (
           <SettingsView
             settings={settings}
+            appInfo={appInfo}
             isSaving={isSavingSettings}
             onPreviewTheme={(theme) => setPreviewTheme(theme)}
             onSave={handleSaveSettings}
+            onOpenURL={(url) => void handleOpenURL(url)}
           />
         ) : (
           <PortList
@@ -427,13 +480,14 @@ export const App: React.FC = () => {
             isLoading={isLoading}
             error={listError}
             expandedKey={expandedKey}
-            killingPid={killingPid}
+            killingPids={killingPids}
             onToggleExpand={(key) =>
               setExpandedKey((prev) => (prev === key ? null : key))
             }
             onKill={handleKill}
             onOpenURL={handleOpenURL}
             onOpenFolder={handleOpenFolder}
+            onCopyError={(msg) => showToast("error", msg)}
           />
         )}
       </main>

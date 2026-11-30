@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package cli
 
 import (
@@ -6,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -621,7 +626,11 @@ func TestCLIUsageIncludesWaitAndTUIKeys(t *testing.T) {
 	}
 	usage := out.String()
 	for _, want := range []string{
+		"portkill kill [flags] <port>",
+		"portkill ls [flags]",
+		"--show-secrets",
 		"portkill wait [flags] <port>",
+		"portkill version",
 		"  o ",
 		"  O ",
 		"  y ",
@@ -630,5 +639,171 @@ func TestCLIUsageIncludesWaitAndTUIKeys(t *testing.T) {
 		if !strings.Contains(usage, want) {
 			t.Fatalf("expected %q in usage output:\n%s", want, usage)
 		}
+	}
+}
+
+type mockNetTimeoutError struct {
+	timeout bool
+}
+
+func (e mockNetTimeoutError) Error() string {
+	if e.timeout {
+		return "i/o timeout"
+	}
+	return "network error"
+}
+
+func (e mockNetTimeoutError) Timeout() bool   { return e.timeout }
+func (e mockNetTimeoutError) Temporary() bool { return true }
+
+func TestCLIWaitDownDistinguishesTimeoutFromRefused(t *testing.T) {
+	t.Run("probe timeout keeps polling and times out with exit 124", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "context deadline exceeded", err: context.DeadlineExceeded},
+			{name: "net timeout error", err: mockNetTimeoutError{timeout: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				out := &bytes.Buffer{}
+				errOut := &bytes.Buffer{}
+				r := &Runner{
+					Scanner: &panicOnScanScanner{},
+					Killer:  &mockKiller{},
+					Config:  config.Default(),
+					Out:     out,
+					Err:     errOut,
+					WaitProbe: func(_ context.Context, _ string, _ uint32) (bool, error) {
+						calls.Add(1)
+						return false, tc.err
+					},
+				}
+
+				code := r.Run(context.Background(), []string{"wait", "--down", "3000", "--timeout", "50ms", "--interval", "10ms"})
+				if code != 124 {
+					t.Fatalf("expected exit 124 when --down probe only sees timeouts, got %d (stdout=%q stderr=%q)", code, out.String(), errOut.String())
+				}
+				if calls.Load() < 2 {
+					t.Fatalf("expected --down to keep polling on probe timeout, got %d calls", calls.Load())
+				}
+				if out.Len() != 0 {
+					t.Fatalf("expected no success message on stdout, got %q", out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("timeout then connection refused succeeds with exit 0", func(t *testing.T) {
+		var calls atomic.Int32
+		out := &bytes.Buffer{}
+		errOut := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &panicOnScanScanner{},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     errOut,
+			WaitProbe: func(_ context.Context, _ string, _ uint32) (bool, error) {
+				if calls.Add(1) < 3 {
+					return false, context.DeadlineExceeded
+				}
+				return false, syscall.ECONNREFUSED
+			},
+		}
+
+		code := r.Run(context.Background(), []string{"wait", "--down", "3000", "--timeout", "1s", "--interval", "5ms"})
+		if code != 0 {
+			t.Fatalf("expected exit 0 once connection refused follows timeouts, got %d (stderr: %s)", code, errOut.String())
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 probe calls, got %d", calls.Load())
+		}
+	})
+
+	t.Run("mock probe returning false, nil satisfies --down immediately", func(t *testing.T) {
+		var calls atomic.Int32
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &panicOnScanScanner{},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+			WaitProbe: func(_ context.Context, _ string, _ uint32) (bool, error) {
+				calls.Add(1)
+				return false, nil
+			},
+		}
+
+		code := r.Run(context.Background(), []string{"wait", "--down", "3000"})
+		if code != 0 || calls.Load() != 1 {
+			t.Fatalf("expected immediate exit 0 with 1 probe call, got code=%d calls=%d", code, calls.Load())
+		}
+	})
+
+	t.Run("fatal probe error sanitizes ANSI escapes", func(t *testing.T) {
+		errOut := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &panicOnScanScanner{},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     &bytes.Buffer{},
+			Err:     errOut,
+			WaitProbe: func(_ context.Context, _ string, _ uint32) (bool, error) {
+				return false, errors.New("bad\x1b[31mhost")
+			},
+		}
+
+		code := r.Run(context.Background(), []string{"wait", "--host", "host\x1b]0;Evil\x07", "3000"})
+		if code != 1 {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		if strings.Contains(errOut.String(), "\x1b") || strings.Contains(errOut.String(), "Evil") {
+			t.Fatalf("expected ANSI/OSC stripped from wait error output, got %q", errOut.String())
+		}
+	})
+}
+
+func TestIsConnRefusedErrAndDefaultTCPProbe(t *testing.T) {
+	if !isConnRefusedErr(syscall.ECONNREFUSED) {
+		t.Fatal("expected ECONNREFUSED to be recognized as connection refused")
+	}
+	if isConnRefusedErr(context.DeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded not to be treated as connection refused")
+	}
+	if isConnRefusedErr(mockNetTimeoutError{timeout: true}) {
+		t.Fatal("expected net timeout error not to be treated as connection refused")
+	}
+	if isConnRefusedErr(syscall.ETIMEDOUT) {
+		t.Fatal("expected ETIMEDOUT not to be treated as connection refused")
+	}
+	if runtime.GOOS == "windows" && !isConnRefusedErr(syscall.Errno(10061)) {
+		t.Fatal("expected WSAECONNREFUSED (10061) to be recognized on Windows")
+	}
+	if !isNonFatalProbeErr(context.DeadlineExceeded) || !isNonFatalProbeErr(mockNetTimeoutError{timeout: true}) {
+		t.Fatal("expected timeout errors to remain non-fatal for polling")
+	}
+
+	// Verify defaultTCPProbe returns (false, nil) on a closed loopback port.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := uint32(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	up, probeErr := defaultTCPProbe(context.Background(), "127.0.0.1", port)
+	if up || probeErr != nil {
+		t.Fatalf("expected (false, nil) on closed loopback port, got up=%v err=%v", up, probeErr)
+	}
+
+	// Verify defaultTCPProbe returns (false, err) when context times out.
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	up, probeErr = defaultTCPProbe(expiredCtx, "127.0.0.1", port)
+	if up || !errors.Is(probeErr, context.DeadlineExceeded) {
+		t.Fatalf("expected (false, DeadlineExceeded) on expired context, got up=%v err=%v", up, probeErr)
 	}
 }

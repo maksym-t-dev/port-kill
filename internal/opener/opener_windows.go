@@ -1,10 +1,18 @@
 //go:build windows
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package opener
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -45,7 +53,11 @@ func openURLOS(validURL string) error {
 }
 
 func openFolderOS(cleanDir string) error {
-	cmd := exec.Command("explorer.exe", cleanDir)
+	explorerPath, err := resolveExplorerPath()
+	if err != nil {
+		return fmt.Errorf("failed to open folder: %w", err)
+	}
+	cmd := exec.Command(explorerPath, cleanDir)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("failed to open folder: %w", err)
 	}
@@ -53,4 +65,34 @@ func openFolderOS(cleanDir string) error {
 		_ = cmd.Wait()
 	}()
 	return nil
+}
+
+func resolveExplorerPath() (string, error) {
+	var candidates []string
+	if winDir, err := windows.GetWindowsDirectory(); err == nil {
+		if trimmed := strings.TrimSpace(winDir); trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+	}
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		candidates = append(candidates, sysRoot)
+	}
+
+	for _, dir := range candidates {
+		clean := filepath.Clean(dir)
+		if !filepath.IsAbs(clean) {
+			continue
+		}
+		candidate := filepath.Join(clean, "explorer.exe")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	for _, dir := range candidates {
+		clean := filepath.Clean(dir)
+		if filepath.IsAbs(clean) {
+			return filepath.Join(clean, "explorer.exe"), nil
+		}
+	}
+	return "", errors.New("unable to locate Windows directory for explorer.exe")
 }

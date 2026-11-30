@@ -611,6 +611,13 @@ select:focus-visible {
 
 .pk-inspector-inner {
   overflow: hidden;
+  visibility: hidden;
+  transition: visibility 0s linear 0.18s;
+}
+
+.pk-card.is-expanded .pk-inspector-inner {
+  visibility: visible;
+  transition-delay: 0s;
 }
 
 .pk-inspector {
@@ -979,6 +986,31 @@ select:focus-visible {
 .pk-btn-secondary:hover {
   color: var(--text);
   border-color: var(--border);
+}
+
+.pk-about-group {
+  gap: 6px;
+}
+
+.pk-about-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pk-about-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.pk-about-btn {
+  height: 27px;
+  padding: 0 10px;
+  font-size: 11px;
 }
 
 /* Footer */

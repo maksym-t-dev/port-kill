@@ -1,7 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,13 +21,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/sanitize"
 	"github.com/maksym-t-dev/port-kill/internal/tui"
 )
-
-var Version = "0.3.0"
 
 const defaultProbeTimeout = 150 * time.Millisecond
 
@@ -58,17 +63,18 @@ func (s *stringSliceFlag) Set(v string) error {
 func reorderFlags(args []string, valueFlags map[string]bool) []string {
 	var flags []string
 	var positionals []string
+	var rest []string
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			positionals = append(positionals, args[i:]...)
+			rest = args[i:]
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
 			trimmed := strings.TrimLeft(arg, "-")
-			if !strings.Contains(trimmed, "=") && valueFlags[trimmed] && i+1 < len(args) {
+			if !strings.Contains(trimmed, "=") && valueFlags[trimmed] && i+1 < len(args) && args[i+1] != "--" {
 				i++
 				flags = append(flags, args[i])
 			}
@@ -77,10 +83,30 @@ func reorderFlags(args []string, valueFlags map[string]bool) []string {
 		positionals = append(positionals, arg)
 	}
 
-	out := make([]string, 0, len(flags)+len(positionals))
+	out := make([]string, 0, len(flags)+len(positionals)+len(rest))
 	out = append(out, flags...)
 	out = append(out, positionals...)
+	out = append(out, rest...)
 	return out
+}
+
+func (r *Runner) parseSubcommandFlags(fs *flag.FlagSet, args []string, valueFlags map[string]bool) (int, bool) {
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	err := fs.Parse(reorderFlags(args, valueFlags))
+	if err == nil {
+		return 0, true
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		if r.Out != nil {
+			_, _ = r.Out.Write(buf.Bytes())
+		}
+		return 0, false
+	}
+	if r.Err != nil {
+		_, _ = r.Err.Write(buf.Bytes())
+	}
+	return 2, false
 }
 
 // Runner executes PortKill CLI subcommands or launches the interactive TUI.
@@ -103,7 +129,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 			r.printUsage()
 			return 0
 		case "version", "-v", "--version":
-			fmt.Fprintf(r.Out, "portkill v%s\n", Version)
+			r.printVersion()
 			return 0
 		case "ls", "list":
 			return r.runList(ctx, args[1:])
@@ -151,7 +177,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		return 0
 	}
 	if showVer {
-		fmt.Fprintf(r.Out, "portkill v%s\n", Version)
+		r.printVersion()
 		return 0
 	}
 
@@ -164,7 +190,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		if _, ok := parsePortArg(rem[0]); ok {
 			return r.runKill(ctx, args)
 		}
-		fmt.Fprintf(r.Err, "unknown command or invalid port: %q\n\n", rem[0])
+		fmt.Fprintf(r.Err, "unknown command or invalid port: %q\n\n", sanitize.Text(rem[0]))
 		r.printUsage()
 		return 2
 	}
@@ -174,7 +200,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		return 1
 	}
 	if err := r.LaunchTUI(portFilter, includeAll); err != nil {
-		fmt.Fprintf(r.Err, "portkill error: %v\n", err)
+		fmt.Fprintf(r.Err, "portkill error: %s\n", sanitize.Text(err.Error()))
 		return 1
 	}
 	return 0
@@ -182,20 +208,21 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 
 func (r *Runner) runList(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
-	fs.SetOutput(r.Err)
 	var (
-		includeAll bool
-		asJSON     bool
-		filter     string
+		includeAll  bool
+		asJSON      bool
+		showSecrets bool
+		filter      string
 	)
 	fs.BoolVar(&includeAll, "all", false, "include non-listening connections")
 	fs.BoolVar(&includeAll, "a", false, "include non-listening connections")
 	fs.BoolVar(&asJSON, "json", false, "output as JSON")
+	fs.BoolVar(&showSecrets, "show-secrets", false, "include unmasked secrets in command lines")
 	fs.StringVar(&filter, "port", "", "filter by port or query")
 	fs.StringVar(&filter, "p", "", "filter by port or query")
 
-	if err := fs.Parse(reorderFlags(args, portValueFlags)); err != nil {
-		return 2
+	if code, ok := r.parseSubcommandFlags(fs, args, portValueFlags); !ok {
+		return code
 	}
 	if filter == "" && fs.NArg() > 0 {
 		filter = strings.Join(fs.Args(), " ")
@@ -203,16 +230,17 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 
 	entries, err := r.Scanner.Scan(ctx, ports.ScanOptions{IncludeAll: includeAll})
 	if err != nil {
-		fmt.Fprintf(r.Err, "scan failed: %v\n", err)
+		fmt.Fprintf(r.Err, "scan failed: %s\n", sanitize.Text(err.Error()))
 		return 1
 	}
 
-	filtered := tui.FilterAndSort(entries, filter, tui.SortPort)
+	prepared := sanitizeListEntries(entries, showSecrets, !asJSON)
+	filtered := tui.FilterAndSort(prepared, filter, tui.SortPort)
 	if asJSON {
 		enc := json.NewEncoder(r.Out)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(filtered); err != nil {
-			fmt.Fprintf(r.Err, "encode json: %v\n", err)
+			fmt.Fprintf(r.Err, "encode json: %s\n", sanitize.Text(err.Error()))
 			return 1
 		}
 		return 0
@@ -254,9 +282,34 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 	return 0
 }
 
+func sanitizeListEntries(entries []ports.PortEntry, showSecrets, stripANSI bool) []ports.PortEntry {
+	out := make([]ports.PortEntry, len(entries))
+	copy(out, entries)
+	for i := range out {
+		if !showSecrets {
+			out[i].Cmdline = sanitize.MaskSecrets(out[i].Cmdline)
+		}
+		if stripANSI {
+			out[i].Protocol = ports.Protocol(sanitize.Text(string(out[i].Protocol)))
+			out[i].LocalAddr = sanitize.Text(out[i].LocalAddr)
+			out[i].RemoteAddr = sanitize.Text(out[i].RemoteAddr)
+			out[i].Status = sanitize.Text(out[i].Status)
+			out[i].ParentName = sanitize.Text(out[i].ParentName)
+			out[i].ProcessName = sanitize.Text(out[i].ProcessName)
+			out[i].Cmdline = sanitize.Text(out[i].Cmdline)
+			out[i].Exe = sanitize.Text(out[i].Exe)
+			out[i].Cwd = sanitize.Text(out[i].Cwd)
+			out[i].Tag = sanitize.Text(out[i].Tag)
+			out[i].SystemReason = sanitize.Text(out[i].SystemReason)
+			out[i].ContainerName = sanitize.Text(out[i].ContainerName)
+			out[i].ContainerImage = sanitize.Text(out[i].ContainerImage)
+		}
+	}
+	return out
+}
+
 func (r *Runner) runKill(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("kill", flag.ContinueOnError)
-	fs.SetOutput(r.Err)
 	var (
 		portFlags  stringSliceFlag
 		tree       bool
@@ -275,8 +328,8 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	fs.BoolVar(&includeAll, "all", false, "match non-listening connections too")
 	fs.BoolVar(&includeAll, "a", false, "match non-listening connections too")
 
-	if err := fs.Parse(reorderFlags(args, portValueFlags)); err != nil {
-		return 2
+	if code, ok := r.parseSubcommandFlags(fs, args, portValueFlags); !ok {
+		return code
 	}
 
 	rawPorts := make([]string, 0, len(portFlags)+fs.NArg())
@@ -304,7 +357,7 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 
 	entries, err := r.Scanner.Scan(ctx, ports.ScanOptions{IncludeAll: includeAll})
 	if err != nil {
-		fmt.Fprintf(r.Err, "scan failed: %v\n", err)
+		fmt.Fprintf(r.Err, "scan failed: %s\n", sanitize.Text(err.Error()))
 		return 1
 	}
 
@@ -332,12 +385,14 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	}
 	for _, e := range matched {
 		if (e.IsSystem || e.ContainerHost) && r.Config.ConfirmOnSystem && !yes {
+			procName := sanitize.Text(e.ProcessName)
+			sysReason := sanitize.Text(e.SystemReason)
 			if e.IsSystem {
 				fmt.Fprintf(r.Out, "⚠ %s (PID %d on :%d) is protected (%s). Kill anyway? [y/N]: ",
-					e.ProcessName, e.PID, e.Port, e.SystemReason)
+					procName, e.PID, e.Port, sysReason)
 			} else {
 				fmt.Fprintf(r.Out, "⚠ %s (PID %d on :%d) serves Docker containers (killing stops all containers). Kill anyway? [y/N]: ",
-					e.ProcessName, e.PID, e.Port)
+					procName, e.PID, e.Port)
 			}
 			if !readYes(inReader) {
 				fmt.Fprintln(r.Out, "Cancelled.")
@@ -356,9 +411,10 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 
 	exitCode := 0
 	for _, e := range matched {
+		procName := sanitize.Text(e.ProcessName)
 		res := r.Killer.Kill(ctx, e.PID, mode)
 		if res.Err != nil {
-			fmt.Fprintf(r.Err, "✗ Failed to kill %s (PID %d) on :%d: %v\n", e.ProcessName, e.PID, e.Port, res.Err)
+			fmt.Fprintf(r.Err, "✗ Failed to kill %s (PID %d) on :%d: %s\n", procName, e.PID, e.Port, sanitize.Text(res.Err.Error()))
 			exitCode = 1
 			continue
 		}
@@ -366,14 +422,13 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 		if tree && res.KilledCount > 1 {
 			extra = fmt.Sprintf(" (+%d child)", res.KilledCount-1)
 		}
-		fmt.Fprintf(r.Out, "✓ Killed %s (PID %d) on :%d%s\n", e.ProcessName, e.PID, e.Port, extra)
+		fmt.Fprintf(r.Out, "✓ Killed %s (PID %d) on :%d%s\n", procName, e.PID, e.Port, extra)
 	}
 	return exitCode
 }
 
 func (r *Runner) runWait(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
-	fs.SetOutput(r.Err)
 	var (
 		up       bool
 		down     bool
@@ -395,8 +450,8 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 	fs.BoolVar(&quiet, "quiet", false, "suppress status and timeout output")
 	fs.BoolVar(&quiet, "q", false, "suppress status and timeout output")
 
-	if err := fs.Parse(reorderFlags(args, waitValueFlags)); err != nil {
-		return 2
+	if code, ok := r.parseSubcommandFlags(fs, args, waitValueFlags); !ok {
+		return code
 	}
 	if up && down {
 		fmt.Fprintln(r.Err, "cannot specify both --up and --down")
@@ -419,11 +474,11 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 
 	wantUp := !down
 	host = strings.TrimSpace(host)
-	targetLabel := formatWaitTarget(host, port)
+	targetLabel := sanitize.Text(formatWaitTarget(host, port))
 
 	if ctx.Err() != nil {
 		if !quiet {
-			fmt.Fprintf(r.Err, "Cancelled waiting for %s: %v\n", targetLabel, ctx.Err())
+			fmt.Fprintf(r.Err, "Cancelled waiting for %s: %s\n", targetLabel, sanitize.Text(ctx.Err().Error()))
 		}
 		return 1
 	}
@@ -440,10 +495,12 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 		reached, err := probe(waitCtx, host, port)
 		if ctx.Err() != nil {
 			if !quiet {
-				fmt.Fprintf(r.Err, "Cancelled waiting for %s: %v\n", targetLabel, ctx.Err())
+				fmt.Fprintf(r.Err, "Cancelled waiting for %s: %s\n", targetLabel, sanitize.Text(ctx.Err().Error()))
 			}
 			return 1
 		}
+
+		confirmedDown := false
 		if err != nil {
 			if waitCtx.Err() != nil {
 				if !quiet {
@@ -452,13 +509,18 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 				return 124
 			}
 			if !isNonFatalProbeErr(err) {
-				fmt.Fprintf(r.Err, "Probe failed for %s: %v\n", targetLabel, err)
+				fmt.Fprintf(r.Err, "Probe failed for %s: %s\n", targetLabel, sanitize.Text(err.Error()))
 				return 1
 			}
+			if !wantUp && isConnRefusedErr(err) {
+				confirmedDown = true
+			}
 			reached = false
+		} else if !reached {
+			confirmedDown = true
 		}
 
-		if reached == wantUp {
+		if (wantUp && reached) || (!wantUp && confirmedDown) {
 			if !quiet {
 				if wantUp {
 					fmt.Fprintf(r.Out, "✓ Port %s is up\n", targetLabel)
@@ -481,14 +543,14 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 		case <-ctx.Done():
 			timer.Stop()
 			if !quiet {
-				fmt.Fprintf(r.Err, "Cancelled waiting for %s: %v\n", targetLabel, ctx.Err())
+				fmt.Fprintf(r.Err, "Cancelled waiting for %s: %s\n", targetLabel, sanitize.Text(ctx.Err().Error()))
 			}
 			return 1
 		case <-waitCtx.Done():
 			timer.Stop()
 			if ctx.Err() != nil {
 				if !quiet {
-					fmt.Fprintf(r.Err, "Cancelled waiting for %s: %v\n", targetLabel, ctx.Err())
+					fmt.Fprintf(r.Err, "Cancelled waiting for %s: %s\n", targetLabel, sanitize.Text(ctx.Err().Error()))
 				}
 				return 1
 			}
@@ -549,7 +611,7 @@ func defaultTCPProbe(ctx context.Context, host string, port uint32) (bool, error
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		if isNonFatalProbeErr(err) {
+		if isConnRefusedErr(err) {
 			return false, nil
 		}
 		return false, err
@@ -572,7 +634,8 @@ func defaultTCPProbe(ctx context.Context, host string, port uint32) (bool, error
 	}
 
 	var fatalErr error
-	nonFatalCount := 0
+	var transientErr error
+	refusedCount := 0
 	for range hosts {
 		res := <-ch
 		if res.up {
@@ -582,15 +645,24 @@ func defaultTCPProbe(ctx context.Context, host string, port uint32) (bool, error
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
+		if isConnRefusedErr(res.err) {
+			refusedCount++
+			continue
+		}
 		if isNonFatalProbeErr(res.err) {
-			nonFatalCount++
+			if transientErr == nil {
+				transientErr = res.err
+			}
 			continue
 		}
 		if res.err != nil && !isLoopbackUnavailableErr(res.err) && fatalErr == nil {
 			fatalErr = res.err
 		}
 	}
-	if nonFatalCount == 0 && fatalErr != nil {
+	if transientErr != nil {
+		return false, transientErr
+	}
+	if refusedCount == 0 && fatalErr != nil {
 		return false, fatalErr
 	}
 	return false, nil
@@ -609,9 +681,27 @@ func probeTCPHost(ctx context.Context, host, portStr string, timeout time.Durati
 	return false, err
 }
 
+func isConnRefusedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	// WSAECONNREFUSED(10061)
+	if matchesWindowsErrno(err, 10061) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused")
+}
+
 func isNonFatalProbeErr(err error) bool {
 	if err == nil {
 		return false
+	}
+	if isConnRefusedErr(err) {
+		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 		return true
@@ -620,18 +710,13 @@ func isNonFatalProbeErr(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ETIMEDOUT) ||
+	if errors.Is(err, syscall.ETIMEDOUT) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
-	// WSAECONNREFUSED(10061), WSAETIMEDOUT(10060), WSAECONNRESET(10054), WSAECONNABORTED(10053)
-	if matchesWindowsErrno(err, 10061, 10060, 10054, 10053) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection refused") || strings.Contains(msg, "actively refused")
+	// WSAETIMEDOUT(10060), WSAECONNRESET(10054), WSAECONNABORTED(10053)
+	return matchesWindowsErrno(err, 10060, 10054, 10053)
 }
 
 func isLoopbackUnavailableErr(err error) bool {
@@ -676,15 +761,19 @@ func readYes(reader *bufio.Reader) bool {
 	return ans == "y" || ans == "yes"
 }
 
+func (r *Runner) printVersion() {
+	fmt.Fprintln(r.Out, buildinfo.VersionText("portkill"))
+}
+
 func (r *Runner) printUsage() {
-	fmt.Fprintln(r.Out, `PortKill — Fast terminal port & process manager
+	fmt.Fprintf(r.Out, `PortKill — Fast terminal port & process manager
 
 Usage:
   portkill                      Launch interactive TUI
   portkill -p 3000              Launch TUI pre-filtered to port 3000
   portkill <port> [port...]     Instantly kill process(es) listening on port(s)
   portkill kill [flags] <port>  Kill with flags (-t tree, -f force, -y yes)
-  portkill ls [flags]           List active ports (-a all, --json, -p filter)
+  portkill ls [flags]           List active ports (-a all, --json, -p filter, --show-secrets)
   portkill wait [flags] <port>  Wait for port up/down (--up, --down, -t, -i, --host, -q)
   portkill version              Show version
 
@@ -695,7 +784,10 @@ TUI Shortcuts:
   y           Copy URL          Y           Copy command line
   space       Multi-select      l           Toggle LISTEN / ALL
   s           Cycle sort        tab/enter   Toggle process Inspector
-  t           Switch theme      ?           Show all shortcuts`)
+  t           Switch theme      ?           Show all shortcuts
+
+License: %s • %s
+`, buildinfo.License, buildinfo.SourceURL)
 }
 
 func parsePortArg(s string) (uint32, bool) {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package docker
 
 import (
@@ -10,11 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/sanitize"
 )
 
 const (
@@ -36,6 +42,12 @@ var backoffSchedule = []time.Duration{
 
 var _ ports.ContainerEnricher = (*Client)(nil)
 
+type inFlight struct {
+	done       chan struct{}
+	containers map[ports.ContainerPortKey]ports.ContainerInfo
+	err        error
+}
+
 // Client queries a local Docker Engine daemon over its Unix socket or Windows named pipe
 // to resolve published container host ports.
 type Client struct {
@@ -48,6 +60,7 @@ type Client struct {
 	failureCount   int
 	cooldownUntil  time.Time
 	lastErr        error
+	flight         *inFlight
 }
 
 // NewClient creates a Docker enricher client configured with the platform default socket/pipe dialer.
@@ -99,47 +112,88 @@ func (c *Client) LookupPublishedPorts(ctx context.Context) (map[ports.ContainerP
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
 		return nil, err
 	}
 
 	now := c.now()
 	if c.cache != nil && now.Before(c.cacheExpiresAt) {
-		return cloneContainerMap(c.cache), nil
+		cached := cloneContainerMap(c.cache)
+		c.mu.Unlock()
+		return cached, nil
 	}
 
 	if c.lastErr != nil && now.Before(c.cooldownUntil) {
-		return nil, c.lastErr
-	}
-
-	result, err := c.fetchPublishedPorts(ctx)
-	if err != nil {
-		// Caller-side cancellation/expiry must neither wipe normal cache nor penalize daemon backoff.
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		c.failureCount++
-		c.lastErr = err
-		c.cooldownUntil = c.now().Add(backoffDuration(c.failureCount))
+		err := c.lastErr
+		c.mu.Unlock()
 		return nil, err
 	}
 
-	c.cache = result
-	c.cacheExpiresAt = c.now().Add(cacheTTL)
-	c.failureCount = 0
-	c.cooldownUntil = time.Time{}
-	c.lastErr = nil
+	call := c.flight
+	if call == nil {
+		call = &inFlight{done: make(chan struct{})}
+		c.flight = call
+		go c.runSingleFlight(call)
+	}
+	c.mu.Unlock()
 
-	return cloneContainerMap(result), nil
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		return cloneContainerMap(call.containers), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) runSingleFlight(call *inFlight) {
+	reqCtx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	var (
+		result map[ports.ContainerPortKey]ports.ContainerInfo
+		err    error
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("docker lookup panic: %v", r)
+		}
+
+		c.mu.Lock()
+		if err != nil {
+			c.failureCount++
+			c.lastErr = err
+			c.cooldownUntil = c.now().Add(backoffDuration(c.failureCount))
+		} else {
+			c.cache = result
+			c.cacheExpiresAt = c.now().Add(cacheTTL)
+			c.failureCount = 0
+			c.cooldownUntil = time.Time{}
+			c.lastErr = nil
+		}
+		call.containers = result
+		call.err = err
+		if c.flight == call {
+			c.flight = nil
+		}
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	result, err = c.fetchPublishedPorts(reqCtx)
 }
 
 func (c *Client) fetchPublishedPorts(ctx context.Context) (map[ports.ContainerPortKey]ports.ContainerInfo, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dockerContainersURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dockerContainersURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -184,12 +238,12 @@ type apiContainerPort struct {
 func buildContainerPortMap(containers []apiContainer) map[ports.ContainerPortKey]ports.ContainerInfo {
 	out := make(map[ports.ContainerPortKey]ports.ContainerInfo)
 	for _, ctr := range containers {
-		shortID := shortenContainerID(ctr.ID)
-		name := normalizeContainerName(ctr.Names, shortID)
+		shortID := sanitize.Text(shortenContainerID(sanitize.Text(ctr.ID)))
+		name := sanitize.Text(normalizeContainerName(ctr.Names, shortID))
 		info := ports.ContainerInfo{
 			ID:    shortID,
 			Name:  name,
-			Image: ctr.Image,
+			Image: sanitize.Text(ctr.Image),
 		}
 		for _, p := range ctr.Ports {
 			if p.PublicPort == 0 {
@@ -198,7 +252,7 @@ func buildContainerPortMap(containers []apiContainer) map[ports.ContainerPortKey
 			key := ports.ContainerPortKey{
 				Protocol: normalizeProtocol(p.Type),
 				Port:     uint32(p.PublicPort),
-				HostIP:   strings.TrimSpace(p.IP),
+				HostIP:   strings.TrimSpace(sanitize.Text(p.IP)),
 			}
 			out[key] = info
 		}
@@ -216,7 +270,7 @@ func shortenContainerID(id string) string {
 
 func normalizeContainerName(names []string, fallbackID string) string {
 	if len(names) > 0 {
-		name := strings.TrimPrefix(strings.TrimSpace(names[0]), "/")
+		name := strings.TrimPrefix(strings.TrimSpace(sanitize.Text(names[0])), "/")
 		if name != "" {
 			return name
 		}
@@ -251,7 +305,28 @@ func cloneContainerMap(src map[ports.ContainerPortKey]ports.ContainerInfo) map[p
 	return dst
 }
 
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDotDotSegment(s string) bool {
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveUnixSocketPath(dockerHost string) (string, error) {
+	if containsControlChar(dockerHost) {
+		return "", fmt.Errorf("invalid DOCKER_HOST %q: contains control characters", dockerHost)
+	}
 	raw := strings.TrimSpace(dockerHost)
 	if raw == "" {
 		return defaultUnixSocketPath, nil
@@ -270,13 +345,22 @@ func resolveUnixSocketPath(dockerHost string) (string, error) {
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		return "", fmt.Errorf("invalid unix DOCKER_HOST %q: unexpected host %q", dockerHost, u.Host)
 	}
-	if u.Path == "" || u.Path == "/" {
-		return "", fmt.Errorf("invalid unix DOCKER_HOST %q: empty socket path", dockerHost)
+	if containsControlChar(u.Path) {
+		return "", fmt.Errorf("invalid unix DOCKER_HOST %q: socket path contains control characters", dockerHost)
+	}
+	if !path.IsAbs(u.Path) || u.Path == "/" {
+		return "", fmt.Errorf("invalid unix DOCKER_HOST %q: socket path must be absolute", dockerHost)
+	}
+	if hasDotDotSegment(u.Path) {
+		return "", fmt.Errorf("invalid unix DOCKER_HOST %q: path traversal not allowed", dockerHost)
 	}
 	return u.Path, nil
 }
 
 func resolveWindowsPipePath(dockerHost string) (string, error) {
+	if containsControlChar(dockerHost) {
+		return "", fmt.Errorf("invalid DOCKER_HOST %q: contains control characters", dockerHost)
+	}
 	raw := strings.TrimSpace(dockerHost)
 	if raw == "" {
 		return defaultWindowsPipePath, nil
@@ -296,9 +380,14 @@ func resolveWindowsPipePath(dockerHost string) (string, error) {
 		return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: expected npipe://", dockerHost)
 	}
 
-	rest = strings.ReplaceAll(rest[2:], `\`, "/")
-	rest = strings.TrimRight(rest, "/")
-	trimmed := strings.TrimLeft(rest, "/")
+	afterScheme := rest[2:]
+	if strings.ContainsAny(afterScheme, ":?*") {
+		return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: contains forbidden characters", dockerHost)
+	}
+
+	normalized := strings.ReplaceAll(afterScheme, `\`, "/")
+	normalized = strings.TrimRight(normalized, "/")
+	trimmed := strings.TrimLeft(normalized, "/")
 	if trimmed == "" {
 		return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: empty pipe path", dockerHost)
 	}
@@ -308,10 +397,16 @@ func resolveWindowsPipePath(dockerHost string) (string, error) {
 	}
 
 	parts := strings.SplitN(trimmed, "/", 3)
-	if len(parts) < 3 || parts[0] == "" || !strings.EqualFold(parts[1], "pipe") || parts[2] == "" {
+	if len(parts) < 3 || parts[0] != "." || !strings.EqualFold(parts[1], "pipe") || parts[2] == "" {
 		return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: expected //./pipe/<name>", dockerHost)
 	}
 
+	for _, seg := range strings.Split(parts[2], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: invalid pipe path segment", dockerHost)
+		}
+	}
+
 	pipeName := strings.ReplaceAll(parts[2], "/", `\`)
-	return `\\` + parts[0] + `\pipe\` + pipeName, nil
+	return `\\.\pipe\` + pipeName, nil
 }

@@ -1,5 +1,9 @@
 //go:build windows
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package docker
 
 import (
@@ -59,7 +63,7 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 			0,
 			nil,
 			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_OVERLAPPED,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
 			0,
 		)
 		if err == nil {
@@ -90,8 +94,37 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 		}
 
 		if waitErr := waitNamedPipe(pathPtr, waitMs); waitErr != nil {
+			if errors.Is(waitErr, windows.ERROR_SEM_TIMEOUT) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if !time.Now().Before(deadline) {
+					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+				}
+				continue
+			}
 			if errors.Is(waitErr, windows.ERROR_FILE_NOT_FOUND) {
-				return nil, fmt.Errorf("docker pipe %s not found: %w", pipePath, waitErr)
+				// WaitNamedPipeW can return ERROR_FILE_NOT_FOUND on existing busy pipes in
+				// low-integrity sandboxes (or if the last instance closed concurrently).
+				// Retry briefly so CreateFile either connects or confirms absence.
+				pause := 10 * time.Millisecond
+				if remNow := time.Until(deadline); remNow < pause {
+					pause = remNow
+				}
+				if pause <= 0 {
+					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+				}
+				timer := time.NewTimer(pause)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+				if !time.Now().Before(deadline) {
+					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+				}
+				continue
 			}
 			return nil, fmt.Errorf("wait docker pipe %s: %w", pipePath, waitErr)
 		}
@@ -299,21 +332,20 @@ func (c *pipeConn) execIO(isWrite bool, buf []byte) (int, error) {
 	var done uint32
 	var ioErr error
 	if isWrite {
-		ioErr = windows.WriteFile(h, buf, &done, ov)
+		ioErr = windows.WriteFile(h, buf, nil, ov)
 	} else {
-		ioErr = windows.ReadFile(h, buf, &done, ov)
+		ioErr = windows.ReadFile(h, buf, nil, ov)
 	}
 
-	if ioErr == nil {
-		if !isWrite && done == 0 {
-			return 0, io.EOF
-		}
-		return int(done), nil
-	}
-	if !isWrite && errors.Is(ioErr, windows.ERROR_MORE_DATA) && done > 0 {
-		return int(done), nil
+	if ioErr == nil || errors.Is(ioErr, windows.ERROR_MORE_DATA) {
+		resErr := windows.GetOverlappedResult(h, ov, &done, false)
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(ov)
+		return c.finishOverlapped(isWrite, done, resErr)
 	}
 	if !errors.Is(ioErr, windows.ERROR_IO_PENDING) {
+		runtime.KeepAlive(buf)
+		runtime.KeepAlive(ov)
 		return 0, normalizePipeErr(isWrite, ioErr, c.isClosed())
 	}
 

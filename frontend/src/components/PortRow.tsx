@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { PortItem } from "../types";
 import {
@@ -9,6 +13,7 @@ import {
 } from "./Icons";
 
 const CONFIRM_RESET_MS = 3000;
+const ARM_COOLDOWN_MS = 300;
 const COPY_RESET_MS = 1400;
 
 type CopiedKind = "url" | "cmd" | "pid";
@@ -107,6 +112,7 @@ interface PortRowProps {
   onKill: (item: PortItem, tree: boolean) => void;
   onOpenURL: (url: string) => Promise<void>;
   onOpenFolder: (dir: string) => Promise<void>;
+  onCopyError: (msg: string) => void;
 }
 
 export const PortRow: React.FC<PortRowProps> = ({
@@ -117,12 +123,15 @@ export const PortRow: React.FC<PortRowProps> = ({
   onKill,
   onOpenURL,
   onOpenFolder,
+  onCopyError,
 }) => {
   const [copiedKind, setCopiedKind] = useState<CopiedKind | null>(null);
   const [busyAction, setBusyAction] = useState<"url" | "folder" | null>(null);
   const [armedAction, setArmedAction] = useState<"kill" | "tree" | null>(null);
   const armTimerRef = useRef<number | null>(null);
+  const armedAtRef = useRef<number>(0);
   const copyTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(true);
   const isProtected = item.read_only || item.is_system;
   const isContainerHost = Boolean(item.container_host);
   const requiresConfirm = !isProtected && isSensitiveProcess(item);
@@ -132,11 +141,14 @@ export const PortRow: React.FC<PortRowProps> = ({
       window.clearTimeout(armTimerRef.current);
       armTimerRef.current = null;
     }
+    armedAtRef.current = 0;
     setArmedAction(null);
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (armTimerRef.current !== null) {
         window.clearTimeout(armTimerRef.current);
       }
@@ -147,6 +159,16 @@ export const PortRow: React.FC<PortRowProps> = ({
   }, []);
 
   useEffect(() => {
+    const onHidden = () => {
+      clearArm();
+    };
+    window.addEventListener("portkill:hidden", onHidden);
+    return () => {
+      window.removeEventListener("portkill:hidden", onHidden);
+    };
+  }, [clearArm]);
+
+  useEffect(() => {
     if (isKilling) {
       clearArm();
     }
@@ -155,16 +177,23 @@ export const PortRow: React.FC<PortRowProps> = ({
   const handleActionClick = (e: React.MouseEvent, tree: boolean) => {
     e.stopPropagation();
     const action: "kill" | "tree" = tree ? "tree" : "kill";
-    if (requiresConfirm && armedAction !== action) {
-      if (armTimerRef.current !== null) {
-        window.clearTimeout(armTimerRef.current);
+    if (requiresConfirm) {
+      if (armedAction !== action) {
+        if (armTimerRef.current !== null) {
+          window.clearTimeout(armTimerRef.current);
+        }
+        armedAtRef.current = Date.now();
+        setArmedAction(action);
+        armTimerRef.current = window.setTimeout(() => {
+          armTimerRef.current = null;
+          armedAtRef.current = 0;
+          setArmedAction(null);
+        }, CONFIRM_RESET_MS);
+        return;
       }
-      setArmedAction(action);
-      armTimerRef.current = window.setTimeout(() => {
-        armTimerRef.current = null;
-        setArmedAction(null);
-      }, CONFIRM_RESET_MS);
-      return;
+      if (Date.now() - armedAtRef.current < ARM_COOLDOWN_MS) {
+        return;
+      }
     }
 
     clearArm();
@@ -178,38 +207,45 @@ export const PortRow: React.FC<PortRowProps> = ({
   ) => {
     e.stopPropagation();
     const ok = await copyText(value);
-    if (!ok) return;
+    if (!isMountedRef.current) return;
+    if (!ok) {
+      onCopyError("Failed to copy to clipboard");
+      return;
+    }
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
     }
     setCopiedKind(kind);
     copyTimerRef.current = window.setTimeout(() => {
       copyTimerRef.current = null;
-      setCopiedKind(null);
+      if (isMountedRef.current) {
+        setCopiedKind(null);
+      }
     }, COPY_RESET_MS);
   };
 
-  const handleOpenURLClick = async (e: React.MouseEvent, url: string) => {
+  const runBusyAction = async (
+    e: React.MouseEvent,
+    kind: "url" | "folder",
+    fn: () => Promise<void>
+  ) => {
     e.stopPropagation();
     if (busyAction !== null) return;
-    setBusyAction("url");
+    setBusyAction(kind);
     try {
-      await onOpenURL(url);
+      await fn();
     } finally {
-      setBusyAction(null);
+      if (isMountedRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
-  const handleOpenFolderClick = async (e: React.MouseEvent, dir: string) => {
-    e.stopPropagation();
-    if (busyAction !== null) return;
-    setBusyAction("folder");
-    try {
-      await onOpenFolder(dir);
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const handleOpenURLClick = (e: React.MouseEvent, url: string) =>
+    runBusyAction(e, "url", () => onOpenURL(url));
+
+  const handleOpenFolderClick = (e: React.MouseEvent, dir: string) =>
+    runBusyAction(e, "folder", () => onOpenFolder(dir));
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -373,7 +409,11 @@ export const PortRow: React.FC<PortRowProps> = ({
         </div>
       </div>
 
-      <div className="pk-inspector-wrap">
+      <div
+        className="pk-inspector-wrap"
+        aria-hidden={!isExpanded}
+        inert={!isExpanded}
+      >
         <div className="pk-inspector-inner">
           <div className="pk-inspector" onClick={(e) => e.stopPropagation()}>
             <div className="pk-inspector-grid">

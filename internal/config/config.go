@@ -1,11 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package config
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+const maxConfigBytes = 1 << 20 // 1 MiB
 
 // Config stores user preferences for PortKill.
 type Config struct {
@@ -61,7 +68,7 @@ func Path() (string, error) {
 	return filepath.Join(dir, "portkill", "config.json"), nil
 }
 
-// Load reads configuration from disk, falling back to Default on missing or invalid files.
+// Load reads configuration from disk, falling back to Default on missing, oversized, or invalid files.
 func Load() Config {
 	cfg := Default()
 	path, err := Path()
@@ -69,9 +76,15 @@ func Load() Config {
 		return cfg
 	}
 
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return cfg
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil || len(data) > maxConfigBytes {
+		return Default()
 	}
 
 	if err := json.Unmarshal(data, &cfg); err != nil {
@@ -86,18 +99,49 @@ func Load() Config {
 	return cfg
 }
 
-// Save persists the configuration to disk.
+// Save persists the configuration atomically to disk with restrictive permissions.
 func Save(cfg Config) error {
 	path, err := Path()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+
+	tmpFile, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

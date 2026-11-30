@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package bridge
 
 import (
@@ -5,8 +9,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 )
@@ -234,7 +240,82 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 	}
 }
 
+func TestToPortItem_MasksSecretsAndSanitizesDisplayFields(t *testing.T) {
+	entry := ports.PortEntry{
+		Port:           3443,
+		Protocol:       ports.ProtoTCP,
+		Family:         "IPv4",
+		LocalAddr:      "127.0.0.1",
+		Status:         "LISTEN",
+		PID:            4100,
+		ParentName:     "bash\x1b[31m\r\n",
+		ProcessName:    "node\x1b[2J\x1b[31m.exe\x07",
+		Cmdline:        "node server.js --https --token=supersecret123 --database-url postgres://admin:dbpass99@127.0.0.1:5432/app \x1b[32m--port=3443\x1b[0m",
+		Exe:            "C:\\app\\node\x1b[31m.exe",
+		Cwd:            "C:\\app\u202Edir\u202C",
+		Tag:            "Vite\x1b]0;EvilTitle\x07 Dev",
+		ContainerName:  "\x1b[33mweb-api\x1b[0m",
+		ContainerImage: "nginx:\x1b[31malpine\x1b[0m",
+		SystemReason:   "System\tReason\x00",
+	}
+
+	item := toPortItem(entry, true)
+
+	if item.LocalURL != "https://localhost:3443" {
+		t.Fatalf("expected https LocalURL preserved before secret masking, got %q", item.LocalURL)
+	}
+	if strings.Contains(item.Cmdline, "supersecret123") || strings.Contains(item.Cmdline, "dbpass99") {
+		t.Fatalf("expected secrets masked in Cmdline, got %q", item.Cmdline)
+	}
+	if !strings.Contains(item.Cmdline, "--token=***") {
+		t.Fatalf("expected --token=*** in Cmdline, got %q", item.Cmdline)
+	}
+	if !strings.Contains(item.Cmdline, "postgres://admin:***@127.0.0.1:5432/app") {
+		t.Fatalf("expected DB password masked in Cmdline, got %q", item.Cmdline)
+	}
+	if strings.Contains(item.Cmdline, "\x1b") {
+		t.Fatalf("expected ANSI stripped from Cmdline, got %q", item.Cmdline)
+	}
+
+	if item.ProcessName != "node.exe" {
+		t.Fatalf("ProcessName = %q, want %q", item.ProcessName, "node.exe")
+	}
+	if item.ParentName != "bash  " {
+		t.Fatalf("ParentName = %q, want %q", item.ParentName, "bash  ")
+	}
+	if item.Exe != "C:\\app\\node.exe" {
+		t.Fatalf("Exe = %q, want %q", item.Exe, "C:\\app\\node.exe")
+	}
+	if item.Cwd != "C:\\appdir" {
+		t.Fatalf("Cwd = %q, want %q", item.Cwd, "C:\\appdir")
+	}
+	if item.Tag != "Vite Dev" {
+		t.Fatalf("Tag = %q, want %q", item.Tag, "Vite Dev")
+	}
+	if item.ContainerName != "web-api" {
+		t.Fatalf("ContainerName = %q, want %q", item.ContainerName, "web-api")
+	}
+	if item.ContainerImage != "nginx:alpine" {
+		t.Fatalf("ContainerImage = %q, want %q", item.ContainerImage, "nginx:alpine")
+	}
+	if item.SystemReason != "System Reason" {
+		t.Fatalf("SystemReason = %q, want %q", item.SystemReason, "System Reason")
+	}
+}
+
 func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
+	seedPort3000 := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			Family:      "IPv4",
+			LocalAddr:   "127.0.0.1",
+			Status:      "LISTEN",
+			PID:         1001,
+			ProcessName: "node.exe",
+		},
+	}
+
 	t.Run("blocks dangerous or invalid URLs without calling hook", func(t *testing.T) {
 		blockedInputs := []struct {
 			name string
@@ -281,12 +362,15 @@ func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
 
 	t.Run("opens valid HTTP URL and normalizes scheme", func(t *testing.T) {
 		var gotURLs []string
-		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+		b := New(&mockScanner{entries: seedPort3000}, &mockKiller{}, config.Default(), HostHooks{
 			OpenURL: func(rawURL string) error {
 				gotURLs = append(gotURLs, rawURL)
 				return nil
 			},
 		})
+		if _, err := b.ListPorts("dev"); err != nil {
+			t.Fatalf("ListPorts failed: %v", err)
+		}
 
 		resp, err := b.OpenURL("http://localhost:3000")
 		if err != nil {
@@ -312,11 +396,14 @@ func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
 	})
 
 	t.Run("propagates hook failure in ActionResponse", func(t *testing.T) {
-		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+		b := New(&mockScanner{entries: seedPort3000}, &mockKiller{}, config.Default(), HostHooks{
 			OpenURL: func(string) error {
 				return errors.New("browser launch failed")
 			},
 		})
+		if _, err := b.ListPorts("dev"); err != nil {
+			t.Fatalf("ListPorts failed: %v", err)
+		}
 
 		resp, err := b.OpenURL("http://localhost:3000")
 		if err != nil {
@@ -326,6 +413,111 @@ func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
 			t.Fatalf("unexpected hook error ActionResponse: %+v", resp)
 		}
 	})
+}
+
+func TestOpenURL_AllowlistEnforcement(t *testing.T) {
+	var opened []string
+	scanner := &mockScanner{
+		entries: []ports.PortEntry{
+			{
+				Port:        3000,
+				Protocol:    ports.ProtoTCP,
+				Family:      "IPv4",
+				LocalAddr:   "127.0.0.1",
+				Status:      "LISTEN",
+				PID:         5001,
+				ProcessName: "node.exe",
+			},
+			{
+				Port:        3443,
+				Protocol:    ports.ProtoTCP,
+				Family:      "IPv4",
+				LocalAddr:   "127.0.0.1",
+				Status:      "LISTEN",
+				PID:         5001, // same PID listening on two ports
+				ProcessName: "node.exe",
+				Cmdline:     "node server.js --https",
+			},
+			{
+				Port:        8080,
+				Protocol:    ports.ProtoTCP,
+				Family:      "IPv4",
+				LocalAddr:   "0.0.0.0",
+				Status:      "LISTEN",
+				PID:         5002,
+				ProcessName: "sys-web.exe",
+				IsSystem:    true,
+			},
+		},
+	}
+
+	b := New(scanner, &mockKiller{}, config.Default(), HostHooks{
+		OpenURL: func(rawURL string) error {
+			opened = append(opened, rawURL)
+			return nil
+		},
+	})
+
+	// buildinfo.SourceURL must be allowed even before any ListPorts call.
+	srcResp, err := b.OpenURL("  HTTPS://github.com/maksym-t-dev/port-kill  ")
+	if err != nil {
+		t.Fatalf("OpenURL(SourceURL) error: %v", err)
+	}
+	if !srcResp.Success || srcResp.Message != "Opened "+buildinfo.SourceURL {
+		t.Fatalf("expected SourceURL allowed, got %+v", srcResp)
+	}
+
+	// Non-allowlisted URL must be rejected before ListPorts.
+	preResp, err := b.OpenURL("http://localhost:3000")
+	if err != nil {
+		t.Fatalf("OpenURL(unscanned) error: %v", err)
+	}
+	if preResp.Success || preResp.Error != "URL is not in the active PortKill allowlist" {
+		t.Fatalf("expected allowlist rejection before scan, got %+v", preResp)
+	}
+
+	// Scan dev tab: must populate allowedURLs for BOTH ports of PID 5001 AND system listening port 8080.
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	for _, allowed := range []string{"http://localhost:3000", "https://localhost:3443", "http://localhost:8080", buildinfo.SourceURL} {
+		resp, err := b.OpenURL(allowed)
+		if err != nil {
+			t.Fatalf("OpenURL(%q) error: %v", allowed, err)
+		}
+		if !resp.Success {
+			t.Fatalf("expected %q to be allowlisted, got %+v", allowed, resp)
+		}
+	}
+
+	for _, blocked := range []string{"http://localhost:9999", "https://example.com", buildinfo.SourceURL + "/issues"} {
+		resp, err := b.OpenURL(blocked)
+		if err != nil {
+			t.Fatalf("OpenURL(%q) error: %v", blocked, err)
+		}
+		if resp.Success || resp.Error != "URL is not in the active PortKill allowlist" {
+			t.Fatalf("expected %q rejected by allowlist, got %+v", blocked, resp)
+		}
+	}
+
+	// Rescan dropping port 3000 must revoke http://localhost:3000 from allowlist.
+	scanner.entries = scanner.entries[1:2]
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("second ListPorts failed: %v", err)
+	}
+	staleResp, err := b.OpenURL("http://localhost:3000")
+	if err != nil {
+		t.Fatalf("OpenURL(stale) error: %v", err)
+	}
+	if staleResp.Success || staleResp.Error != "URL is not in the active PortKill allowlist" {
+		t.Fatalf("expected stale URL rejected after rescan, got %+v", staleResp)
+	}
+
+	// Only the 5 allowed calls (1 pre-scan SourceURL + 4 post-scan) should reach the hook.
+	if len(opened) != 5 {
+		t.Fatalf("expected 5 hook calls, got %d: %#v", len(opened), opened)
+	}
 }
 
 func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
@@ -383,12 +575,27 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 		cleanTmp := filepath.Clean(tmp)
 
 		var gotDirs []string
-		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+		scanner := &mockScanner{
+			entries: []ports.PortEntry{
+				{
+					Port:        3000,
+					Protocol:    ports.ProtoTCP,
+					Status:      "LISTEN",
+					PID:         1001,
+					ProcessName: "node.exe",
+					Cwd:         tmp,
+				},
+			},
+		}
+		b := New(scanner, &mockKiller{}, config.Default(), HostHooks{
 			OpenFolder: func(dir string) error {
 				gotDirs = append(gotDirs, dir)
 				return nil
 			},
 		})
+		if _, err := b.ListPorts("dev"); err != nil {
+			t.Fatalf("ListPorts failed: %v", err)
+		}
 
 		resp, err := b.OpenFolder("  " + tmp + string(os.PathSeparator) + ".  ")
 		if err != nil {
@@ -404,11 +611,26 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 
 	t.Run("propagates hook failure in ActionResponse", func(t *testing.T) {
 		tmp := t.TempDir()
-		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+		scanner := &mockScanner{
+			entries: []ports.PortEntry{
+				{
+					Port:        3000,
+					Protocol:    ports.ProtoTCP,
+					Status:      "LISTEN",
+					PID:         1001,
+					ProcessName: "node.exe",
+					Cwd:         tmp,
+				},
+			},
+		}
+		b := New(scanner, &mockKiller{}, config.Default(), HostHooks{
 			OpenFolder: func(string) error {
 				return errors.New("file manager launch failed")
 			},
 		})
+		if _, err := b.ListPorts("dev"); err != nil {
+			t.Fatalf("ListPorts failed: %v", err)
+		}
 
 		resp, err := b.OpenFolder(tmp)
 		if err != nil {
@@ -418,4 +640,89 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 			t.Fatalf("unexpected hook error ActionResponse: %+v", resp)
 		}
 	})
+}
+
+func TestOpenFolder_AllowlistEnforcement(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirOutside := t.TempDir()
+
+	var opened []string
+	scanner := &mockScanner{
+		entries: []ports.PortEntry{
+			{
+				Port:        3000,
+				Protocol:    ports.ProtoTCP,
+				Status:      "LISTEN",
+				PID:         6001,
+				ProcessName: "node.exe",
+				Cwd:         dirA + string(os.PathSeparator) + ".",
+			},
+			{
+				Port:        443,
+				Protocol:    ports.ProtoTCP,
+				Status:      "ESTABLISHED",
+				PID:         6002,
+				ProcessName: "worker.exe",
+				Cwd:         dirB,
+			},
+		},
+	}
+
+	b := New(scanner, &mockKiller{}, config.Default(), HostHooks{
+		OpenFolder: func(dir string) error {
+			opened = append(opened, dir)
+			return nil
+		},
+	})
+
+	// Before ListPorts, even an existing directory must be rejected.
+	preResp, err := b.OpenFolder(dirA)
+	if err != nil {
+		t.Fatalf("OpenFolder(pre-scan) error: %v", err)
+	}
+	if preResp.Success || preResp.Error != "Folder is not in the active PortKill allowlist" {
+		t.Fatalf("expected allowlist error before scan, got %+v", preResp)
+	}
+
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// Both dirA (cleaned) and dirB (from non-listening entry) must be allowed.
+	for _, allowed := range []string{dirA, dirB} {
+		resp, err := b.OpenFolder(allowed)
+		if err != nil {
+			t.Fatalf("OpenFolder(%q) error: %v", allowed, err)
+		}
+		if !resp.Success {
+			t.Fatalf("expected %q to be allowlisted, got %+v", allowed, resp)
+		}
+	}
+
+	// Existing directory not in any scanned entry's Cwd must be rejected.
+	outResp, err := b.OpenFolder(dirOutside)
+	if err != nil {
+		t.Fatalf("OpenFolder(outside) error: %v", err)
+	}
+	if outResp.Success || outResp.Error != "Folder is not in the active PortKill allowlist" {
+		t.Fatalf("expected outside directory rejected, got %+v", outResp)
+	}
+
+	// Rescan dropping dirA must revoke it from allowlist.
+	scanner.entries = scanner.entries[1:]
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("second ListPorts failed: %v", err)
+	}
+	staleResp, err := b.OpenFolder(dirA)
+	if err != nil {
+		t.Fatalf("OpenFolder(stale) error: %v", err)
+	}
+	if staleResp.Success || staleResp.Error != "Folder is not in the active PortKill allowlist" {
+		t.Fatalf("expected stale folder rejected after rescan, got %+v", staleResp)
+	}
+
+	if len(opened) != 2 {
+		t.Fatalf("expected 2 hook calls, got %d: %#v", len(opened), opened)
+	}
 }

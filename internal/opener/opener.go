@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package opener
 
 import (
@@ -9,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrNonHTTPPort indicates a port/socket cannot be represented as a valid local HTTP(S) URL.
@@ -39,7 +45,7 @@ func BuildPortURL(localAddr string, port uint32, tag, procName, cmdline string) 
 }
 
 // ValidateHTTPURL validates that rawURL is strictly an http:// or https:// URL
-// with a non-empty host and no control characters.
+// with a non-empty host and no control characters or unsafe delimiters.
 func ValidateHTTPURL(rawURL string) (string, error) {
 	if hasControlChars(rawURL) {
 		return "", errors.New("URL contains invalid control characters")
@@ -47,6 +53,15 @@ func ValidateHTTPURL(rawURL string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", errors.New("URL is empty")
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", errors.New("URL must not contain whitespace")
+		}
+		switch r {
+		case '"', '\'', '\\', '<', '>', '`':
+			return "", errors.New("URL contains disallowed characters")
+		}
 	}
 
 	parsed, err := url.Parse(trimmed)
@@ -57,6 +72,9 @@ func ValidateHTTPURL(rawURL string) (string, error) {
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("unsupported URL scheme %q (only http and https are allowed)", parsed.Scheme)
+	}
+	if parsed.User != nil {
+		return "", errors.New("URL userinfo is not allowed")
 	}
 	if parsed.Host == "" || parsed.Hostname() == "" {
 		return "", errors.New("URL is missing a valid host")
@@ -72,8 +90,8 @@ func ValidateHTTPURL(rawURL string) (string, error) {
 	return parsed.String(), nil
 }
 
-// ValidateFolder verifies that dir is non-empty, contains no control characters,
-// and exists on disk as a directory.
+// ValidateFolder verifies that dir is an absolute, non-UNC, non-bundle path
+// containing no control characters that resolves to an existing directory.
 func ValidateFolder(dir string) (string, error) {
 	if hasControlChars(dir) {
 		return "", errors.New("folder path contains invalid control characters")
@@ -82,9 +100,39 @@ func ValidateFolder(dir string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("folder path is empty")
 	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", errors.New("folder path must not start with '-'")
+	}
+	if isUNCPath(trimmed) {
+		return "", errors.New("UNC and network folder paths are not allowed")
+	}
 
 	clean := filepath.Clean(trimmed)
-	info, err := os.Stat(clean)
+	if strings.HasPrefix(clean, "-") {
+		return "", errors.New("folder path must not start with '-'")
+	}
+	if isUNCPath(clean) {
+		return "", errors.New("UNC and network folder paths are not allowed")
+	}
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("folder path must be absolute: %s", clean)
+	}
+	if isExecutableBundle(clean) {
+		return "", fmt.Errorf("executable bundle folders are not allowed: %s", clean)
+	}
+
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("folder not accessible: %w", err)
+	}
+	if isUNCPath(resolved) {
+		return "", errors.New("UNC and network folder paths are not allowed")
+	}
+	if isExecutableBundle(resolved) {
+		return "", fmt.Errorf("executable bundle folders are not allowed: %s", clean)
+	}
+
+	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", fmt.Errorf("folder not accessible: %w", err)
 	}
@@ -170,12 +218,27 @@ func detectScheme(port uint32, tag, procName, cmdline string) string {
 	return "http"
 }
 
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
+func isExecutableBundle(p string) bool {
+	base := strings.ToLower(filepath.Base(p))
+	return strings.HasSuffix(base, ".app") ||
+		strings.HasSuffix(base, ".workflow") ||
+		strings.HasSuffix(base, ".action")
+}
+
 func hasControlChars(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b < 0x20 || b == 0x7f {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return true
 		}
+		i += size
 	}
 	return false
 }

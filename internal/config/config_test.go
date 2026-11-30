@@ -1,9 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +150,101 @@ func TestLoadNormalizesInvalidValues(t *testing.T) {
 	}
 	if got.Hotkey != "Ctrl+Alt+Shift+P" {
 		t.Errorf("Hotkey = %q, want %q", got.Hotkey, "Ctrl+Alt+Shift+P")
+	}
+}
+
+func TestSaveAtomicOverwriteAndPermissions(t *testing.T) {
+	path := setTempConfigDir(t)
+
+	first := Default()
+	first.Theme = "tokyo-night"
+	if err := Save(first); err != nil {
+		t.Fatalf("first Save() failed: %v", err)
+	}
+
+	second := Default()
+	second.Theme = "dracula"
+	second.RefreshIntervalMs = 3000
+	second.FavoritePorts = []uint32{8080, 9090}
+	if err := Save(second); err != nil {
+		t.Fatalf("second Save() failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", path, err)
+	}
+	var parsed Config
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("saved config is not valid JSON: %v", err)
+	}
+	if !reflect.DeepEqual(parsed, second) {
+		t.Fatalf("saved JSON = %+v, want %+v", parsed, second)
+	}
+	if loaded := Load(); !reflect.DeepEqual(loaded, second) {
+		t.Fatalf("Load() after overwrite = %+v, want %+v", loaded, second)
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".config-") {
+			t.Fatalf("unexpected leftover temp file: %s", entry.Name())
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			t.Fatalf("Stat dir: %v", err)
+		}
+		if got := dirInfo.Mode().Perm(); got != 0o700 {
+			t.Fatalf("config dir perms = %o, want 700", got)
+		}
+
+		fileInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat file: %v", err)
+		}
+		if got := fileInfo.Mode().Perm(); got != 0o600 {
+			t.Fatalf("config file perms = %o, want 600", got)
+		}
+	}
+}
+
+func TestLoadOversizedConfigFallsBackToDefault(t *testing.T) {
+	path := setTempConfigDir(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	prefix := []byte(`{"theme":"catppuccin","refresh_interval_ms":2000}`)
+	exactLimit := make([]byte, maxConfigBytes)
+	copy(exactLimit, prefix)
+	for i := len(prefix); i < len(exactLimit); i++ {
+		exactLimit[i] = ' '
+	}
+	if err := os.WriteFile(path, exactLimit, 0o600); err != nil {
+		t.Fatalf("WriteFile exact limit: %v", err)
+	}
+	gotAtLimit := Load()
+	if gotAtLimit.Theme != "catppuccin" || gotAtLimit.RefreshIntervalMs != 2000 {
+		t.Fatalf("expected 1 MiB config to load, got %+v", gotAtLimit)
+	}
+
+	oversized := append(bytes.Clone(exactLimit), ' ')
+	if len(oversized) != maxConfigBytes+1 {
+		t.Fatalf("unexpected oversized length %d", len(oversized))
+	}
+	if err := os.WriteFile(path, oversized, 0o600); err != nil {
+		t.Fatalf("WriteFile oversized: %v", err)
+	}
+
+	gotOversized := Load()
+	want := Default()
+	if !reflect.DeepEqual(gotOversized, want) {
+		t.Fatalf("Load() on >1 MiB config = %+v, want %+v", gotOversized, want)
 	}
 }

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package ports
 
 import (
@@ -655,9 +659,52 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 		if _, err := scanner.Scan(ctx, ScanOptions{}); err != nil {
 			t.Fatalf("second Scan failed: %v", err)
 		}
+		if env.newProcessCalls[pid] != 2 {
+			t.Fatalf("expected newProcess to be re-invoked when createTime==0, got %d", env.newProcessCalls[pid])
+		}
 		if env.nameCalls[pid] != 2 || env.cmdlineCalls[pid] != 2 || env.exeCalls[pid] != 2 || env.usernameCalls[pid] != 2 {
 			t.Fatalf("expected static fields not to be cached when createTime==0: name=%d cmd=%d exe=%d user=%d",
 				env.nameCalls[pid], env.cmdlineCalls[pid], env.exeCalls[pid], env.usernameCalls[pid])
+		}
+	})
+
+	t.Run("retains cached PID when non-listening connection remains active under IncludeAll=false", func(t *testing.T) {
+		env := newMockScannerEnv()
+		const pid = int32(3350)
+		ct := time.Now().Add(-15 * time.Second).UnixMilli()
+		env.conns = []gonet.ConnectionStat{
+			{
+				Type:   syscall.SOCK_STREAM,
+				Status: "ESTABLISHED",
+				Pid:    pid,
+				Laddr:  gonet.Addr{IP: "127.0.0.1", Port: 51000},
+				Raddr:  gonet.Addr{IP: "127.0.0.1", Port: 5432},
+			},
+		}
+		env.treePIDs = []int32{pid}
+		env.procs[pid] = &mockProcState{createTime: ct, name: "node.exe", cmdline: "node worker.js"}
+
+		scanner := NewScanner()
+		scanner.ops = env.ops()
+
+		if _, err := scanner.Scan(ctx, ScanOptions{IncludeAll: true}); err != nil {
+			t.Fatalf("IncludeAll=true Scan failed: %v", err)
+		}
+		if scanner.procs[pid] == nil || !scanner.procs[pid].hasStatic {
+			t.Fatalf("expected pid in cache after IncludeAll=true")
+		}
+
+		// Subsequent listen-only scan skips ESTABLISHED socket in output,
+		// but liveConnPIDs retains cache without pruning.
+		entries, err := scanner.Scan(ctx, ScanOptions{IncludeAll: false})
+		if err != nil {
+			t.Fatalf("IncludeAll=false Scan failed: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected 0 listening entries, got %d", len(entries))
+		}
+		if scanner.procs[pid] == nil || scanner.procs[pid].proc == nil {
+			t.Fatalf("expected established PID to remain cached across listen-only scan")
 		}
 	})
 

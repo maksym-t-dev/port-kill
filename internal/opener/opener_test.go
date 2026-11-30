@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package opener
 
 import (
@@ -121,8 +125,10 @@ func TestBuildPortURL(t *testing.T) {
 func TestValidateHTTPURL(t *testing.T) {
 	validCases := []string{
 		"http://localhost:3000",
+		"  http://localhost:3000  ",
 		"https://localhost:8443/app",
 		"HTTP://127.0.0.1:8080",
+		"http://localhost:3000/path%20encoded",
 	}
 	for _, raw := range validCases {
 		if _, err := ValidateHTTPURL(raw); err != nil {
@@ -138,7 +144,22 @@ func TestValidateHTTPURL(t *testing.T) {
 		"http://",
 		"http://localhost:3000\r\nX-Inject: 1",
 		"http://localhost:3000\x00",
+		"http://localhost:3000\x7f",
+		"http://localhost:3000/\u0080",
+		"http://localhost:3000/\u0085",
+		"http://localhost:3000/\u009f",
+		"http://localhost:3000/\xff",
+		"http://localhost:3000/a b",
+		"http://localhost:3000/\u00a0/foo",
+		"http://localhost:3000/?q=\"evil\"",
+		"http://localhost:3000/?q='evil'",
+		"http://localhost:3000/\\evil",
+		"http://localhost:3000/<script>",
+		"http://localhost:3000/?q=>evil",
+		"http://localhost:3000/?q=`id`",
 		"http://localhost:99999",
+		"https://user:pass@github.com/maksym-t-dev/port-kill",
+		"https://user@github.com/maksym-t-dev/port-kill",
 	}
 	for _, raw := range invalidCases {
 		if got, err := ValidateHTTPURL(raw); err == nil {
@@ -169,11 +190,101 @@ func TestValidateFolder(t *testing.T) {
 		t.Fatal("expected error for non-existent folder")
 	}
 
-	if _, err := ValidateFolder(""); err == nil {
-		t.Fatal("expected error for empty folder path")
+	invalidPaths := []struct {
+		name string
+		path string
+	}{
+		{name: "empty", path: ""},
+		{name: "whitespace", path: "   "},
+		{name: "newline control", path: dir + "\n"},
+		{name: "del control", path: dir + "\x7f"},
+		{name: "c1 nel control", path: dir + "\u0085"},
+		{name: "c1 csi control", path: dir + "\u009b"},
+		{name: "invalid utf8", path: dir + "\xff"},
+		{name: "unc backslash", path: `\\server\share`},
+		{name: "unc backslash subpath", path: `\\server\share\folder`},
+		{name: "unc forward slash", path: "//server/share"},
+		{name: "unc forward slash subpath", path: "//server/share/folder"},
+		{name: "leading dash", path: "-rf"},
+		{name: "leading dash single", path: "-"},
+		{name: "trimmed leading dash", path: "  -flag"},
+		{name: "relative dot", path: "."},
+		{name: "relative parent", path: ".."},
+		{name: "relative subpath", path: "relative/subdir"},
+	}
+	for _, tc := range invalidPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotPath, err := ValidateFolder(tc.path); err == nil {
+				t.Fatalf("ValidateFolder(%q) = %q, expected error", tc.path, gotPath)
+			}
+		})
 	}
 
-	if _, err := ValidateFolder(dir + "\n"); err == nil {
-		t.Fatal("expected error for folder path with newline")
+	t.Run("existing relative directory rejected", func(t *testing.T) {
+		relDir := filepath.Join(dir, "relsubdir")
+		if err := os.Mkdir(relDir, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		t.Chdir(dir)
+		if gotPath, err := ValidateFolder("relsubdir"); err == nil {
+			t.Fatalf("ValidateFolder(relative existing dir) = %q, expected error", gotPath)
+		}
+	})
+
+	for _, bundleName := range []string{"Evil.app", "UpperEvil.APP", "Automator.workflow", "Quick.action"} {
+		t.Run("bundle_"+bundleName, func(t *testing.T) {
+			bundleDir := filepath.Join(dir, bundleName)
+			if err := os.Mkdir(bundleDir, 0o755); err != nil {
+				t.Fatalf("Mkdir(%q): %v", bundleDir, err)
+			}
+			if gotPath, err := ValidateFolder(bundleDir); err == nil {
+				t.Fatalf("ValidateFolder(%q) = %q, expected bundle error", bundleDir, gotPath)
+			}
+		})
+	}
+
+	t.Run("symlinks", func(t *testing.T) {
+		targetDir := filepath.Join(dir, "real-target")
+		if err := os.Mkdir(targetDir, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		linkDir := filepath.Join(dir, "link-target")
+		if err := os.Symlink(targetDir, linkDir); err != nil {
+			t.Skipf("symlinks unavailable in this environment: %v", err)
+		}
+
+		gotLink, err := ValidateFolder(linkDir)
+		if err != nil {
+			t.Fatalf("ValidateFolder(%q) unexpected error: %v", linkDir, err)
+		}
+		if gotLink != filepath.Clean(linkDir) {
+			t.Fatalf("ValidateFolder(%q) = %q, want clean input path %q", linkDir, gotLink, filepath.Clean(linkDir))
+		}
+
+		appTarget := filepath.Join(dir, "Target.app")
+		if err := os.Mkdir(appTarget, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		linkToApp := filepath.Join(dir, "innocent-name")
+		if err := os.Symlink(appTarget, linkToApp); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		if gotApp, err := ValidateFolder(linkToApp); err == nil {
+			t.Fatalf("ValidateFolder(%q) = %q, expected error for symlink to .app bundle", linkToApp, gotApp)
+		}
+	})
+}
+
+func TestHasControlChars(t *testing.T) {
+	if hasControlChars("http://localhost:3000/café-日本語") {
+		t.Fatal("expected valid UTF-8 text without control chars to pass")
+	}
+	if hasControlChars("\u00a0") {
+		t.Fatal("did not expect NBSP U+00A0 to be treated as control char")
+	}
+	for _, s := range []string{"\x00", "\x1f", "\n", "\r", "\t", "\x7f", "\u0080", "\u0085", "\u009f", "\xff", "\xc3\x28"} {
+		if !hasControlChars(s) {
+			t.Errorf("hasControlChars(%q) = false, want true", s)
+		}
 	}
 }

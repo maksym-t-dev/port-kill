@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package process
 
 import (
@@ -229,5 +233,146 @@ func TestKillerTreeModeWhenParentExitsAfterChild(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatal("helper parent did not exit after Kill(ModeTree)")
+	}
+}
+
+func TestSafeKillerVerifiesExpectedCreateTime(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cmd := exec.Command(exe, "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "PORTKILL_HELPER_SLEEP=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+	}()
+
+	pid := int32(cmd.Process.Pid)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p, err := goprocess.NewProcessWithContext(ctx, pid)
+	if err != nil {
+		t.Fatalf("NewProcessWithContext: %v", err)
+	}
+	actualCT, err := p.CreateTimeWithContext(ctx)
+	if err != nil || actualCT <= 0 {
+		t.Skipf("CreateTimeWithContext unavailable on this environment: ct=%d err=%v", actualCT, err)
+	}
+
+	k := NewKiller()
+	// Mismatched create time must fail closed and leave helper running.
+	res := k.KillWithOptions(ctx, pid, KillOptions{
+		Mode:               ModeGraceful,
+		ExpectedCreateTime: actualCT - 5000,
+	})
+	if res.Err == nil {
+		t.Fatal("expected ExpectedCreateTime mismatch to fail closed")
+	}
+
+	running, runErr := p.IsRunningWithContext(ctx)
+	if runErr != nil || !running {
+		t.Fatalf("process should still be alive after mismatch refusal (running=%v, err=%v)", running, runErr)
+	}
+
+	// Matching create time must terminate cleanly.
+	res = k.KillWithOptions(ctx, pid, KillOptions{
+		Mode:               ModeGraceful,
+		ExpectedCreateTime: actualCT,
+	})
+	if res.Err != nil {
+		t.Fatalf("KillWithOptions with matching CreateTime failed: %v", res.Err)
+	}
+	_ = cmd.Wait()
+}
+
+func TestCollectPostOrderPIDsFiltersOlderAndUnverifiedChildren(t *testing.T) {
+	ctx := context.Background()
+	const rootPID = int32(100)
+	const rootCT = int64(50_000)
+
+	listPPIDs := func(_ context.Context) (map[int32][]int32, error) {
+		return map[int32][]int32{
+			100: {200, 201, 202},
+			200: {300},
+		}, nil
+	}
+	getCT := func(_ context.Context, pid int32) (int64, error) {
+		switch pid {
+		case 100:
+			return rootCT, nil
+		case 200:
+			return rootCT + 50, nil
+		case 300:
+			return rootCT + 100, nil
+		case 201:
+			return rootCT - 5000, nil // older reused PID (>1s older than root)
+		case 202:
+			return 0, errors.New("access denied") // unverified child
+		default:
+			return 0, nil
+		}
+	}
+
+	got := collectPostOrderPIDsWith(ctx, rootPID, listPPIDs, getCT)
+	if len(got) != 3 || got[0] != 300 || got[1] != 200 || got[2] != 100 {
+		t.Fatalf("unexpected filtered post-order PIDs: %v", got)
+	}
+
+	// Unverified root creation time must NOT traverse descendants.
+	noRootCT := func(_ context.Context, pid int32) (int64, error) {
+		if pid == rootPID {
+			return 0, nil
+		}
+		return rootCT + 10, nil
+	}
+	gotNoRoot := collectPostOrderPIDsWith(ctx, rootPID, listPPIDs, noRootCT)
+	if len(gotNoRoot) != 1 || gotNoRoot[0] != rootPID {
+		t.Fatalf("expected only rootPID when root create time is unavailable, got %v", gotNoRoot)
+	}
+}
+
+func TestKillTreeSkipsProtectedAndEscalatesUnixSurvivors(t *testing.T) {
+	ctx := context.Background()
+	var termCalls, forceCalls []int32
+
+	ops := treeKillOps{
+		goos:        "linux",
+		graceWindow: 60 * time.Millisecond,
+		collectFn: func(_ context.Context, _ int32) []int32 {
+			return []int32{200, 201, 100} // 201 protected, 200 stubborn, 100 exits cleanly
+		},
+		safetyFn: func(_ context.Context, pid int32) bool {
+			return pid == 201
+		},
+		termFn: func(_ context.Context, pid int32) error {
+			termCalls = append(termCalls, pid)
+			return nil
+		},
+		runningFn: func(_ context.Context, pid int32) (bool, error) {
+			return pid == 200, nil // only 200 survives SIGTERM
+		},
+		forceFn: func(_ context.Context, pid int32) error {
+			forceCalls = append(forceCalls, pid)
+			return nil
+		},
+	}
+
+	killed, err := killTreeWithOps(ctx, 100, ops)
+	if err != nil {
+		t.Fatalf("killTreeWithOps unexpected error: %v", err)
+	}
+	if killed != 2 {
+		t.Fatalf("expected 2 killed processes (100 + 200, skipping protected 201), got %d", killed)
+	}
+	if len(termCalls) != 2 || termCalls[0] != 200 || termCalls[1] != 100 {
+		t.Fatalf("unexpected SIGTERM targets: %v", termCalls)
+	}
+	if len(forceCalls) != 1 || forceCalls[0] != 200 {
+		t.Fatalf("expected SIGKILL only for survivor 200, got %v", forceCalls)
 	}
 }

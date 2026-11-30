@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package docker
 
 import (
@@ -566,6 +570,14 @@ func TestResolveDockerHost(t *testing.T) {
 		{name: "npipe rejected", input: "npipe:////./pipe/docker_engine", wantErr: true},
 		{name: "empty unix path", input: "unix://", wantErr: true},
 		{name: "root unix path", input: "unix:///", wantErr: true},
+		{name: "relative unix path", input: "unix:relative/docker.sock", wantErr: true},
+		{name: "dot-dot segment unix", input: "unix:///var/run/../docker.sock", wantErr: true},
+		{name: "dot-dot root unix", input: "unix:///..", wantErr: true},
+		{name: "encoded dot-dot unix", input: "unix:///var/run/%2e%2e/docker.sock", wantErr: true},
+		{name: "null control char unix", input: "unix:///var/run/docker.sock\x00", wantErr: true},
+		{name: "del control char unix", input: "unix:///var/run/docker\x7f.sock", wantErr: true},
+		{name: "newline control char unix", input: "unix:///var/run/docker.sock\n", wantErr: true},
+		{name: "encoded null char unix", input: "unix:///var/run/docker.sock%00", wantErr: true},
 		{name: "unexpected unix host", input: "unix://remote/var/run/docker.sock", wantErr: true},
 		{name: "missing scheme", input: "/var/run/docker.sock", wantErr: true},
 	}
@@ -608,6 +620,20 @@ func TestResolveDockerHost(t *testing.T) {
 		{name: "empty npipe", input: "npipe://", wantErr: true},
 		{name: "missing pipe name", input: "npipe:////./pipe/", wantErr: true},
 		{name: "non-pipe segment", input: "npipe://./share/docker_engine", wantErr: true},
+		{name: "remote smb host rejected", input: "npipe:////evil/pipe/docker_engine", wantErr: true},
+		{name: "localhost host rejected", input: "npipe://localhost/pipe/docker_engine", wantErr: true},
+		{name: "ip host rejected", input: "npipe://127.0.0.1/pipe/docker_engine", wantErr: true},
+		{name: "dot-dot root rejected", input: "npipe:////./pipe/..", wantErr: true},
+		{name: "dot-dot segment rejected", input: "npipe:////./pipe/foo/../bar", wantErr: true},
+		{name: "backslash dot-dot rejected", input: `npipe://\\.\pipe\foo\..\bar`, wantErr: true},
+		{name: "dot segment rejected", input: "npipe:////./pipe/.", wantErr: true},
+		{name: "empty segment rejected", input: "npipe:////./pipe/foo//bar", wantErr: true},
+		{name: "colon rejected", input: "npipe:////./pipe/docker:stream", wantErr: true},
+		{name: "question mark rejected", input: "npipe:////./pipe/docker?query=1", wantErr: true},
+		{name: "asterisk rejected", input: "npipe:////./pipe/docker*", wantErr: true},
+		{name: "null control char rejected", input: "npipe:////./pipe/docker\x00engine", wantErr: true},
+		{name: "del control char rejected", input: "npipe:////./pipe/docker\x7fengine", wantErr: true},
+		{name: "newline control char rejected", input: "npipe:////./pipe/docker\nengine", wantErr: true},
 		{name: "missing scheme", input: `\\.\pipe\docker_engine`, wantErr: true},
 	}
 
@@ -683,5 +709,250 @@ func TestNewClient_PlatformDialFastFailAndUnixIntegration(t *testing.T) {
 	info, ok := got[ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 8090, HostIP: "127.0.0.1"}]
 	if !ok || info.Name != "unix-test" {
 		t.Fatalf("unexpected unix lookup result: %#v", got)
+	}
+}
+
+func TestLookupPublishedPorts_SingleFlight(t *testing.T) {
+	t.Run("two concurrent callers share one dial", func(t *testing.T) {
+		ln, dialCount := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`[{"Id":"111111111111","Names":["/shared"],"Image":"alpine","Ports":[{"IP":"0.0.0.0","PublicPort":8080,"Type":"tcp"}]}]`))
+		}))
+
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var startOnce sync.Once
+
+		client := NewClientWithDialer(func(ctx context.Context) (net.Conn, error) {
+			dialCount.Add(1)
+			startOnce.Do(func() { close(dialStarted) })
+			select {
+			case <-releaseDial:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return ln.Dial(ctx)
+		}, nil)
+
+		type res struct {
+			got map[ports.ContainerPortKey]ports.ContainerInfo
+			err error
+		}
+		ch1 := make(chan res, 1)
+		ch2 := make(chan res, 1)
+
+		go func() {
+			got, err := client.LookupPublishedPorts(context.Background())
+			ch1 <- res{got: got, err: err}
+		}()
+
+		<-dialStarted
+
+		go func() {
+			got, err := client.LookupPublishedPorts(context.Background())
+			ch2 <- res{got: got, err: err}
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		close(releaseDial)
+
+		r1 := <-ch1
+		r2 := <-ch2
+		if r1.err != nil || r2.err != nil {
+			t.Fatalf("unexpected errors: r1=%v, r2=%v", r1.err, r2.err)
+		}
+		if dialCount.Load() != 1 {
+			t.Fatalf("dialCount = %d, want 1", dialCount.Load())
+		}
+		key := ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 8080, HostIP: "0.0.0.0"}
+		if r1.got[key].Name != "shared" || r2.got[key].Name != "shared" {
+			t.Fatalf("unexpected results: r1=%#v, r2=%#v", r1.got, r2.got)
+		}
+
+		// Returned maps must be independent clones.
+		delete(r1.got, key)
+		if _, ok := r2.got[key]; !ok {
+			t.Fatal("mutating first caller map affected second caller map")
+		}
+	})
+
+	t.Run("canceled follower does not poison leader", func(t *testing.T) {
+		ln, dialCount := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`[{"Id":"222222222222","Names":["/leader"],"Image":"nginx","Ports":[{"IP":"127.0.0.1","PublicPort":8081,"Type":"tcp"}]}]`))
+		}))
+
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var startOnce sync.Once
+
+		client := NewClientWithDialer(func(ctx context.Context) (net.Conn, error) {
+			dialCount.Add(1)
+			startOnce.Do(func() { close(dialStarted) })
+			select {
+			case <-releaseDial:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return ln.Dial(ctx)
+		}, nil)
+
+		leaderCh := make(chan error, 1)
+		followerCh := make(chan error, 1)
+
+		go func() {
+			got, err := client.LookupPublishedPorts(context.Background())
+			if err == nil && len(got) != 1 {
+				err = fmt.Errorf("expected 1 entry, got %#v", got)
+			}
+			leaderCh <- err
+		}()
+
+		<-dialStarted
+
+		followerCtx, cancelFollower := context.WithCancel(context.Background())
+		go func() {
+			_, err := client.LookupPublishedPorts(followerCtx)
+			followerCh <- err
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		cancelFollower()
+
+		select {
+		case err := <-followerCh:
+			if !errors.Is(err, context.Canceled) {
+				close(releaseDial)
+				t.Fatalf("follower err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			close(releaseDial)
+			t.Fatal("canceled follower did not unblock promptly")
+		}
+
+		close(releaseDial)
+		if err := <-leaderCh; err != nil {
+			t.Fatalf("leader failed after follower canceled: %v", err)
+		}
+		if dialCount.Load() != 1 {
+			t.Fatalf("dialCount = %d, want 1", dialCount.Load())
+		}
+	})
+
+	t.Run("canceled leader does not poison follower", func(t *testing.T) {
+		ln, dialCount := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`[{"Id":"333333333333","Names":["/follower"],"Image":"redis","Ports":[{"IP":"127.0.0.1","PublicPort":6379,"Type":"tcp"}]}]`))
+		}))
+
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var startOnce sync.Once
+
+		client := NewClientWithDialer(func(ctx context.Context) (net.Conn, error) {
+			dialCount.Add(1)
+			startOnce.Do(func() { close(dialStarted) })
+			select {
+			case <-releaseDial:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return ln.Dial(ctx)
+		}, nil)
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		leaderCh := make(chan error, 1)
+		followerCh := make(chan error, 1)
+
+		go func() {
+			_, err := client.LookupPublishedPorts(leaderCtx)
+			leaderCh <- err
+		}()
+
+		<-dialStarted
+
+		go func() {
+			got, err := client.LookupPublishedPorts(context.Background())
+			if err == nil {
+				info, ok := got[ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 6379, HostIP: "127.0.0.1"}]
+				if !ok || info.Name != "follower" {
+					err = fmt.Errorf("unexpected follower result: %#v", got)
+				}
+			}
+			followerCh <- err
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		cancelLeader()
+
+		select {
+		case err := <-leaderCh:
+			if !errors.Is(err, context.Canceled) {
+				close(releaseDial)
+				t.Fatalf("leader err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			close(releaseDial)
+			t.Fatal("canceled leader did not unblock promptly")
+		}
+
+		close(releaseDial)
+		if err := <-followerCh; err != nil {
+			t.Fatalf("follower failed after leader canceled: %v", err)
+		}
+		if dialCount.Load() != 1 {
+			t.Fatalf("dialCount = %d, want 1", dialCount.Load())
+		}
+	})
+}
+
+func TestLookupPublishedPorts_SanitizesContainerMetadata(t *testing.T) {
+	ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"Id": "\u001b[31m0123456789abcdef\u001b[0m0123456789abcdef",
+				"Names": ["/\u001b[31mweb-\u202eapp\u001b[0m\u0007"],
+				"Image": "\u001b]0;evil\u0007ghcr.io/example/web:\u001b[32mlatest\u001b[0m",
+				"Ports": [{"IP": " 127.0.0.1\u001b[0m ", "PublicPort": 8080, "Type": "tcp"}]
+			},
+			{
+				"Id": "\u001b[33mfedcba9876543210\u001b[0m",
+				"Names": ["/\u001b[31m\u001b[0m"],
+				"Image": "busybox\n\u00001.36",
+				"Ports": [{"IP": "0.0.0.0", "PublicPort": 9090, "Type": "tcp"}]
+			}
+		]`))
+	}))
+
+	client := NewClientWithDialer(ln.Dial, nil)
+	got, err := client.LookupPublishedPorts(context.Background())
+	if err != nil {
+		t.Fatalf("LookupPublishedPorts() error = %v", err)
+	}
+
+	info1, ok := got[ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 8080, HostIP: "127.0.0.1"}]
+	if !ok {
+		t.Fatalf("missing sanitized port 8080 entry in %#v", got)
+	}
+	if info1.ID != "0123456789ab" {
+		t.Errorf("info1.ID = %q, want %q", info1.ID, "0123456789ab")
+	}
+	if info1.Name != "web-app" {
+		t.Errorf("info1.Name = %q, want %q", info1.Name, "web-app")
+	}
+	if info1.Image != "ghcr.io/example/web:latest" {
+		t.Errorf("info1.Image = %q, want %q", info1.Image, "ghcr.io/example/web:latest")
+	}
+
+	info2, ok := got[ports.ContainerPortKey{Protocol: ports.ProtoTCP, Port: 9090, HostIP: "0.0.0.0"}]
+	if !ok {
+		t.Fatalf("missing sanitized port 9090 entry in %#v", got)
+	}
+	if info2.ID != "fedcba987654" {
+		t.Errorf("info2.ID = %q, want %q", info2.ID, "fedcba987654")
+	}
+	if info2.Name != "fedcba987654" {
+		t.Errorf("info2.Name = %q, want fallback %q", info2.Name, "fedcba987654")
+	}
+	if info2.Image != "busybox 1.36" {
+		t.Errorf("info2.Image = %q, want %q", info2.Image, "busybox 1.36")
 	}
 }

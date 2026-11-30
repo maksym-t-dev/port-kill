@@ -1,5 +1,9 @@
 //go:build windows
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Maksym (maksym-t-dev)
+// See LICENSE and NOTICE for license details and additional terms.
+
 package desktop
 
 import (
@@ -47,12 +51,13 @@ const (
 
 	hwndTopmost = ^uintptr(0) // (HWND)-1
 
-	wmDestroy     uintptr = 0x0002
-	wmActivate    uintptr = 0x0006
-	wmClose       uintptr = 0x0010
-	wmHotkey      uintptr = 0x0312
-	wmApp         uintptr = 0x8000
-	wmShowPopover uintptr = wmApp + 1
+	wmDestroy  uintptr = 0x0002
+	wmActivate uintptr = 0x0006
+	wmClose    uintptr = 0x0010
+	wmHotkey   uintptr = 0x0312
+	wmApp      uintptr = 0x8000
+
+	showPopoverMessageName = "PortKillTray_ShowPopover_v1"
 
 	waInactive uint16 = 0
 
@@ -100,6 +105,7 @@ var (
 	procUnhookWindowsHookEx       = user32.NewProc("UnhookWindowsHookEx")
 	procCallNextHookEx            = user32.NewProc("CallNextHookEx")
 	procSetProcessDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+	procRegisterWindowMessageW    = user32.NewProc("RegisterWindowMessageW")
 	procDwmSetWindowAttribute     = dwmapi.NewProc("DwmSetWindowAttribute")
 	procGetDpiForMonitor          = shcore.NewProc("GetDpiForMonitor")
 )
@@ -152,7 +158,24 @@ var (
 
 	cbtCallbackOnce sync.Once
 	cbtCallbackAddr uintptr
+
+	showPopoverMsgOnce sync.Once
+	showPopoverMsgID   uintptr
 )
+
+func showPopoverMsg() uintptr {
+	showPopoverMsgOnce.Do(func() {
+		showPopoverMsgID = wmApp + 1
+		if procRegisterWindowMessageW.Find() == nil {
+			if namePtr, err := windows.UTF16PtrFromString(showPopoverMessageName); err == nil {
+				if id, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(namePtr))); id != 0 {
+					showPopoverMsgID = id
+				}
+			}
+		}
+	})
+	return showPopoverMsgID
+}
 
 // Popover hosts the frameless WebView2 UI positioned near the Windows system tray.
 type Popover struct {
@@ -255,10 +278,11 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 
 	if err := bindBridge(w, b); err != nil {
 		p.markClosed()
-		unregisterPopover(hwnd)
 		if p.origWndProc != 0 {
 			setWindowLongPtrW(hwnd, gwlpWndProc, p.origWndProc)
 		}
+		unregisterPopover(hwnd)
+		w.Destroy()
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return nil, err
 	}
@@ -276,6 +300,7 @@ func bindBridge(w webview2.WebView, b *bridge.Bridge) error {
 		{"pkKillPort", b.KillPort},
 		{"pkGetSettings", b.GetSettings},
 		{"pkSaveSettings", b.SaveSettings},
+		{"pkGetAppInfo", b.GetAppInfo},
 		{"pkOpenTUI", b.OpenTUI},
 		{"pkHideWindow", b.HideWindow},
 		{"pkOpenURL", b.OpenURL},
@@ -429,7 +454,12 @@ func (p *Popover) runOnUI(fn func()) {
 	if p == nil || p.closed.Load() {
 		return
 	}
-	p.runOnUIForce(fn)
+	p.runOnUIForce(func() {
+		if p.closed.Load() {
+			return
+		}
+		fn()
+	})
 }
 
 func (p *Popover) runOnUIForce(fn func()) {
@@ -515,7 +545,12 @@ func (p *Popover) applyHotkeyOnUIThread(spec HotkeySpec, enabled bool) error {
 
 	if err := RegisterWindowHotkey(p.hwnd, popoverHotkeyID, spec); err != nil {
 		if hadOld {
-			_ = RegisterWindowHotkey(p.hwnd, popoverHotkeyID, oldSpec)
+			if restoreErr := RegisterWindowHotkey(p.hwnd, popoverHotkeyID, oldSpec); restoreErr != nil {
+				p.mu.Lock()
+				p.hasHotkey = false
+				p.hotkeySpec = HotkeySpec{}
+				p.mu.Unlock()
+			}
 		}
 		return err
 	}
@@ -758,7 +793,7 @@ func subclassWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 			return 0
 		}
 
-	case wmShowPopover:
+	case showPopoverMsg():
 		if !p.closed.Load() {
 			p.showOnUIThread()
 		}
@@ -781,11 +816,15 @@ func subclassWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		p.mu.Lock()
 		hadHotkey := p.hasHotkey
 		p.hasHotkey = false
+		p.hotkeySpec = HotkeySpec{}
 		p.mu.Unlock()
 		if hadHotkey {
 			_ = UnregisterWindowHotkey(whwnd, popoverHotkeyID)
 		}
 		orig := p.origWndProc
+		if orig != 0 {
+			setWindowLongPtrW(whwnd, gwlpWndProc, orig)
+		}
 		unregisterPopover(whwnd)
 		if orig != 0 {
 			r1, _, _ := procCallWindowProcW.Call(orig, hwnd, msg, wp, lp)
