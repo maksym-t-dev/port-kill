@@ -1,6 +1,7 @@
 # PortKill
 
 [![CI](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml/badge.svg)](https://github.com/maksym-t-dev/port-kill/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/maksym-t-dev/port-kill)](https://github.com/maksym-t-dev/port-kill/releases)
 ![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)
 ![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-555555)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
@@ -49,7 +50,7 @@
 
 ### Option 1: Prebuilt Release Binaries (Recommended)
 
-Download ready-to-run archives from [**GitHub Releases**](https://github.com/maksym-t-dev/port-kill/releases) (built automatically via GoReleaser):
+Download ready-to-run archives from [**GitHub Releases**](https://github.com/maksym-t-dev/port-kill/releases) (built automatically via GoReleaser; see [CHANGELOG.md](CHANGELOG.md) for release notes):
 - **Windows (`portkill_*_windows_*.zip`)** — includes both `portkill.exe` and `portkill-tray.exe` with the embedded Popover UI bundle pre-built.
 - **macOS / Linux (`portkill_*_*.tar.gz`)** — includes the `portkill` CLI/TUI binary.
 
