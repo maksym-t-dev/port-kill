@@ -5,6 +5,7 @@
 import type {
   ActionResponse,
   AppInfoDTO,
+  HiddenPortItem,
   KillResponse,
   PortItem,
   PortListResponse,
@@ -246,13 +247,38 @@ let mockSettings: SettingsDTO = {
 export const isWebViewBridge = (): boolean =>
   typeof window !== "undefined" && typeof window.pkListPorts === "function";
 
+function toHiddenPortItem(item: PortItem): HiddenPortItem {
+  return {
+    port: item.port,
+    protocol: item.protocol,
+    local_addr: item.local_addr,
+    remote_addr: item.remote_addr,
+    status: item.status,
+    pid: item.pid,
+    process_name: item.process_name,
+    tag: item.tag,
+    is_system: item.is_system,
+    system_reason: item.system_reason,
+    container_name: item.container_name,
+    container_image: item.container_image,
+    container_id: item.container_id,
+  };
+}
+
 export async function listPorts(tab: PortTab): Promise<PortListResponse> {
   if (window.pkListPorts) {
     return window.pkListPorts(tab);
   }
   const devItems = mockItems.filter((item) => !item.is_system && !item.read_only);
+  const hiddenItems =
+    tab === "dev"
+      ? mockItems
+          .filter((item) => item.is_system || item.read_only)
+          .map(toHiddenPortItem)
+      : undefined;
   return {
     items: tab === "dev" ? devItems : mockItems,
+    hidden_items: hiddenItems,
     dev_count: devItems.length,
     total_count: mockItems.length,
   };

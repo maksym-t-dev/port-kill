@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.0] - 2026-12-02
 
 ### Added
+- Relevance-ranked, field-aware search across Go (`internal/ports`) and the Windows Popover (`frontend/src/utils/search.ts`), supporting strict port prefix (`:3000`, `port:3000`), `host:port`, and whitelisted field prefixes (`pid:`, `proc:`, `tag:`, `container:`, `cmd:`, `addr:`).
+- Explicit match-reason badges (`[PID]`, `[Cmd]`, `[Addr]`, etc. in TUI; `matched PID`, `matched Cmd`, etc. in Popover), relevance-first TUI sorting while searching, CLI `-f`/`--filter` aliases with actionable `portkill ls -a` empty-state hints, and sanitized `hidden_items` + **Switch to Advanced** discovery banner in Popover `Dev Ports`.
 - `portkill wait` subcommand with `--up`/`--down`, `--timeout`, `-i`/`--interval`, `--host`, and `-q`/`--quiet` flags, returning exit code `124` on timeout and distinguishing `ECONNREFUSED`/`WSAECONNREFUSED` from probe timeouts.
 - `portkill ls --show-secrets` flag to opt into unmasked process command lines (command-line secrets, tokens, and passwords are masked as `***` by default across CLI, TUI, and Windows Popover).
 - Docker Engine container enrichment over Unix sockets and Windows Named Pipes, featuring a non-blocking cache, single-flight deduplication, exponential backoff, `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` pipe flags, and local-only `npipe` validation.

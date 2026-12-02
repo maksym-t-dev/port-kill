@@ -36,6 +36,13 @@ var portValueFlags = map[string]bool{
 	"port": true,
 }
 
+var listValueFlags = map[string]bool{
+	"p":      true,
+	"port":   true,
+	"f":      true,
+	"filter": true,
+}
+
 var waitValueFlags = map[string]bool{
 	"p":        true,
 	"port":     true,
@@ -220,8 +227,10 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 	fs.BoolVar(&showSecrets, "show-secrets", false, "include unmasked secrets in command lines")
 	fs.StringVar(&filter, "port", "", "filter by port or query")
 	fs.StringVar(&filter, "p", "", "filter by port or query")
+	fs.StringVar(&filter, "filter", "", "filter by port or query")
+	fs.StringVar(&filter, "f", "", "filter by port or query")
 
-	if code, ok := r.parseSubcommandFlags(fs, args, portValueFlags); !ok {
+	if code, ok := r.parseSubcommandFlags(fs, args, listValueFlags); !ok {
 		return code
 	}
 	if filter == "" && fs.NArg() > 0 {
@@ -247,7 +256,19 @@ func (r *Runner) runList(ctx context.Context, args []string) int {
 	}
 
 	if len(filtered) == 0 {
-		fmt.Fprintln(r.Out, "No active ports found.")
+		trimmedFilter := strings.TrimSpace(filter)
+		switch {
+		case trimmedFilter != "" && !includeAll:
+			if port, ok := ports.ParseSearchPort(trimmedFilter); ok {
+				fmt.Fprintf(r.Out, "No listening processes found on :%d (try 'portkill ls -a -p %d').\n", port, port)
+			} else {
+				fmt.Fprintf(r.Out, "No active listening ports matched %q (try 'portkill ls -a' or ':port').\n", sanitize.Text(trimmedFilter))
+			}
+		case trimmedFilter != "" && includeAll:
+			fmt.Fprintf(r.Out, "No sockets matched %q.\n", sanitize.Text(trimmedFilter))
+		default:
+			fmt.Fprintln(r.Out, "No active ports found.")
+		}
 		return 0
 	}
 
@@ -773,7 +794,8 @@ Usage:
   portkill -p 3000              Launch TUI pre-filtered to port 3000
   portkill <port> [port...]     Instantly kill process(es) listening on port(s)
   portkill kill [flags] <port>  Kill with flags (-t tree, -f force, -y yes)
-  portkill ls [flags]           List active ports (-a all, --json, -p filter, --show-secrets)
+  portkill ls [flags]           List active ports (-a all, --json, -p/-f filter, --show-secrets)
+                                Filter syntax: :3000, port:, pid:, proc:, tag:, cmd:, addr:, container:
   portkill wait [flags] <port>  Wait for port up/down (--up, --down, -t, -i, --host, -q)
   portkill version              Show version
 

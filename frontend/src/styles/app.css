@@ -316,6 +316,7 @@ select:focus-visible {
 .pk-banner-info {
   background: var(--accent-soft);
   border: 1px solid rgba(122, 162, 247, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   color: var(--text);
 }
 
@@ -333,6 +334,35 @@ select:focus-visible {
 
 .pk-banner-error .pk-banner-icon {
   color: var(--red);
+}
+
+.pk-banner-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.pk-banner-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--surface);
+  color: var(--accent);
+  border: 1px solid rgba(122, 162, 247, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.pk-banner-btn:hover {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
 }
 
 /* Port List & Cards */
@@ -462,6 +492,20 @@ select:focus-visible {
 .pk-tag-other {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.pk-match-badge {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--border-subtle);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: 0.01em;
 }
 
 .pk-row-sub {

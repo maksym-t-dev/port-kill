@@ -8,14 +8,18 @@ import { SearchIcon } from "./Icons";
 interface SearchBarProps {
   inputRef: React.RefObject<HTMLInputElement | null>;
   value: string;
-  placeholder: string;
+  placeholder?: string;
   onChange: (value: string) => void;
 }
+
+const DEFAULT_PLACEHOLDER = "Search port (:3000), name, pid:, cmd:…";
+const SEARCH_TOOLTIP =
+  "Search by port (:3000, 127.0.0.1:3000), name, tag, container, or prefix: port:, pid:, proc:, tag:, container:, cmd:, addr:";
 
 export const SearchBar: React.FC<SearchBarProps> = ({
   inputRef,
   value,
-  placeholder,
+  placeholder = DEFAULT_PLACEHOLDER,
   onChange,
 }) => {
   return (
@@ -31,6 +35,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
+          title={SEARCH_TOOLTIP}
           aria-label="Filter active ports"
           spellCheck={false}
           autoComplete="off"

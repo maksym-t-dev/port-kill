@@ -50,8 +50,25 @@ export interface PortItem {
   local_url?: string;
 }
 
+export interface HiddenPortItem {
+  port: number;
+  protocol: string;
+  local_addr: string;
+  remote_addr?: string;
+  status: string;
+  pid: number;
+  process_name: string;
+  tag?: string;
+  is_system: boolean;
+  system_reason?: string;
+  container_name?: string;
+  container_image?: string;
+  container_id?: string;
+}
+
 export interface PortListResponse {
   items: PortItem[];
+  hidden_items?: HiddenPortItem[];
   dev_count: number;
   total_count: number;
   error?: string;

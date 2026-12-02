@@ -4,6 +4,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { PortItem } from "../types";
+import type { MatchField } from "../utils/search";
 import {
   CheckIcon,
   CopyIcon,
@@ -104,8 +105,66 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+function getMatchBadge(
+  matchField: MatchField | undefined,
+  item: PortItem
+): { label: string; title: string } | null {
+  switch (matchField) {
+    case "pid":
+      return { label: "matched PID", title: `Matched PID ${item.pid}` };
+    case "cmdline":
+      return {
+        label: "matched Cmd",
+        title: item.cmdline
+          ? `Matched command line: ${item.cmdline}`
+          : "Matched command line",
+      };
+    case "addr":
+      return {
+        label: "matched Addr",
+        title: `Matched address ${item.local_addr}${
+          item.remote_addr ? ` → ${item.remote_addr}` : ""
+        }`,
+      };
+    case "tag":
+      return {
+        label: "matched Tag",
+        title: item.tag ? `Matched tag: ${item.tag}` : "Matched tag",
+      };
+    case "process":
+      return {
+        label: "matched Proc",
+        title: `Matched process: ${item.process_name}`,
+      };
+    case "container": {
+      const details = [
+        item.container_name,
+        item.container_image,
+        item.container_id,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        label: "matched Ctr",
+        title: details ? `Matched container: ${details}` : "Matched container",
+      };
+    }
+    case "port_sub":
+      return {
+        label: "matched Port",
+        title: `Matched port substring :${item.port}`,
+      };
+    case "":
+    case "port_exact":
+    case "port_prefix":
+    default:
+      return null;
+  }
+}
+
 interface PortRowProps {
   item: PortItem;
+  matchField?: MatchField;
   isExpanded: boolean;
   isKilling: boolean;
   onToggleExpand: (key: string) => void;
@@ -117,6 +176,7 @@ interface PortRowProps {
 
 export const PortRow: React.FC<PortRowProps> = ({
   item,
+  matchField,
   isExpanded,
   isKilling,
   onToggleExpand,
@@ -314,6 +374,7 @@ export const PortRow: React.FC<PortRowProps> = ({
   const localUrl = item.local_url;
   const cwd = item.cwd;
   const cmdline = item.cmdline;
+  const matchBadge = getMatchBadge(matchField, item);
 
   return (
     <article
@@ -354,6 +415,12 @@ export const PortRow: React.FC<PortRowProps> = ({
                 }
               >
                 {item.tag}
+              </span>
+            )}
+
+            {matchBadge && (
+              <span className="pk-match-badge" title={matchBadge.title}>
+                {matchBadge.label}
               </span>
             )}
           </div>

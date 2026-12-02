@@ -497,3 +497,96 @@ func TestGopsutilScannerDetectsLocalListener(t *testing.T) {
 			targetPort, selfPID, len(entries))
 	}
 }
+
+func matchQueryEntries() map[string]PortEntry {
+	return map[string]PortEntry{
+		"A": {Port: 3000, PID: 18420, ProcessName: "node.exe", Tag: "Next.js", Cmdline: "node next dev -p 3000", LocalAddr: "127.0.0.1"},
+		"B": {Port: 30001, PID: 4100, ProcessName: "node.exe", LocalAddr: "127.0.0.1"},
+		"C": {Port: 5173, PID: 13000, ProcessName: "vite", Cmdline: "node vite --proxy http://localhost:3000", LocalAddr: "0.0.0.0"},
+		"D": {Port: 8080, PID: 3000, ProcessName: "python", Cmdline: "python -m http.server", LocalAddr: "127.0.0.1"},
+		"E": {Port: 5432, PID: 7000, ProcessName: "com.docker.backend.exe", ContainerName: "pg", ContainerImage: "postgres:16-alpine", ContainerID: "abc123def456", LocalAddr: "127.0.0.1"},
+	}
+}
+
+func TestPortEntryMatchQueryRanked(t *testing.T) {
+	entries := matchQueryEntries()
+	none := MatchResult{}
+	r := func(tier int, f MatchField) MatchResult { return MatchResult{Matched: true, Tier: tier, Field: f} }
+	all0 := r(0, MatchNone)
+
+	tests := []struct {
+		query string
+		want  map[string]MatchResult // missing key => expect no match
+	}{
+		{":3000", map[string]MatchResult{"A": r(1, MatchPortExact), "B": r(2, MatchPortPref)}},
+		{"port:3000", map[string]MatchResult{"A": r(1, MatchPortExact), "B": r(2, MatchPortPref)}},
+		{":300", map[string]MatchResult{"A": r(2, MatchPortPref), "B": r(2, MatchPortPref)}},
+		{":", map[string]MatchResult{"A": all0, "B": all0, "C": all0, "D": all0, "E": all0}},
+		{"port:", map[string]MatchResult{"A": all0, "B": all0, "C": all0, "D": all0, "E": all0}},
+		{"3000", map[string]MatchResult{"A": r(1, MatchPortExact), "B": r(2, MatchPortPref), "C": r(4, MatchPID), "D": r(4, MatchPID)}},
+		{"pid:3000", map[string]MatchResult{"D": r(4, MatchPID)}},
+		{"pid:abc", map[string]MatchResult{}},
+		{"proc:node", map[string]MatchResult{"A": r(3, MatchProcess), "B": r(3, MatchProcess)}},
+		{"proc:vite", map[string]MatchResult{"C": r(3, MatchProcess)}},
+		{"cmd:proxy", map[string]MatchResult{"C": r(5, MatchCmdline)}},
+		{"tag:next", map[string]MatchResult{"A": r(3, MatchTag)}},
+		{"addr:127", map[string]MatchResult{"A": r(5, MatchAddr), "B": r(5, MatchAddr), "D": r(5, MatchAddr), "E": r(5, MatchAddr)}},
+		{"container:postgres", map[string]MatchResult{"E": r(3, MatchContainer)}},
+		{"127.0.0.1:3000", map[string]MatchResult{"A": r(1, MatchPortExact)}},
+		{"localhost:3000", map[string]MatchResult{"A": r(1, MatchPortExact)}},
+		{"*:5173", map[string]MatchResult{"C": r(1, MatchPortExact)}},
+		{"postgres:16", map[string]MatchResult{"E": r(3, MatchContainer)}},
+		{"mongo:7", map[string]MatchResult{}},
+		{"vite", map[string]MatchResult{"C": r(3, MatchProcess)}},
+		{"next", map[string]MatchResult{"A": r(3, MatchTag)}},
+		{"18420", map[string]MatchResult{"A": r(4, MatchPID)}},
+		{"127.0", map[string]MatchResult{"A": r(5, MatchAddr), "B": r(5, MatchAddr), "D": r(5, MatchAddr), "E": r(5, MatchAddr)}},
+		{"  NODE ", map[string]MatchResult{"A": r(3, MatchProcess), "B": r(3, MatchProcess), "C": r(5, MatchCmdline)}},
+		{"abc123", map[string]MatchResult{"E": r(5, MatchContainer)}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			for name, entry := range entries {
+				want, ok := tt.want[name]
+				if !ok {
+					want = none
+				}
+				got := entry.MatchQuery(tt.query)
+				if got != want {
+					t.Errorf("entry %s MatchQuery(%q) = %+v, want %+v", name, tt.query, got, want)
+				}
+				if entry.MatchesQuery(tt.query) != got.Matched {
+					t.Errorf("entry %s MatchesQuery(%q) disagrees with MatchQuery", name, tt.query)
+				}
+			}
+		})
+	}
+}
+
+func TestParseSearchPort(t *testing.T) {
+	tests := []struct {
+		query string
+		port  uint32
+		ok    bool
+	}{
+		{":3000", 3000, true},
+		{"port:8080", 8080, true},
+		{"PORT:8080", 8080, true},
+		{" 3000 ", 3000, true},
+		{"3000", 3000, true},
+		{"65535", 65535, true},
+		{"0", 0, false},
+		{"70000", 0, false},
+		{"abc", 0, false},
+		{":abc", 0, false},
+		{"pid:1", 0, false},
+		{"", 0, false},
+	}
+	for _, tt := range tests {
+		port, ok := ParseSearchPort(tt.query)
+		if port != tt.port || ok != tt.ok {
+			t.Errorf("ParseSearchPort(%q) = (%d, %v), want (%d, %v)", tt.query, port, ok, tt.port, tt.ok)
+		}
+	}
+}

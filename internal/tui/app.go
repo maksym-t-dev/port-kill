@@ -90,11 +90,13 @@ type App struct {
 	width  int
 	height int
 
-	entries  []ports.PortEntry
-	filtered []ports.PortEntry
-	cursor   int
-	offset   int
-	selected map[string]bool
+	entries    []ports.PortEntry
+	filtered   []ports.PortEntry
+	ranked     []RankedEntry
+	matchByKey map[string]ports.MatchResult
+	cursor     int
+	offset     int
+	selected   map[string]bool
 
 	includeAll    bool
 	sortField     SortField
@@ -115,7 +117,7 @@ type App struct {
 // NewApp constructs the TUI model.
 func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, initialFilter string) *App {
 	ti := textinput.New()
-	ti.Placeholder = "port, process, tag, cmdline..."
+	ti.Placeholder = ":3000, node, pid:, cmd:…"
 	ti.Prompt = "🔍 / "
 	ti.CharLimit = 64
 	if initialFilter != "" {
@@ -140,6 +142,7 @@ func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, ini
 		keys:          DefaultKeyMap(),
 		styles:        styles,
 		themeIdx:      themeIdx,
+		matchByKey:    make(map[string]ports.MatchResult),
 		selected:      make(map[string]bool),
 		includeAll:    !cfg.DefaultListenOnly,
 		sortField:     SortPort,
@@ -366,7 +369,9 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		a.search, cmd = a.search.Update(msg)
 		if a.search.Value() != prev {
-			a.rebuildFiltered(a.currentKey())
+			a.cursor = 0
+			a.offset = 0
+			a.rebuildFiltered("")
 		}
 		return a, cmd
 	}
@@ -676,7 +681,13 @@ func (a *App) pruneSelected() {
 }
 
 func (a *App) rebuildFiltered(preserveKey string) {
-	a.filtered = FilterAndSort(a.entries, a.search.Value(), a.sortField)
+	a.ranked = FilterAndRank(a.entries, a.search.Value(), a.sortField)
+	a.filtered = make([]ports.PortEntry, len(a.ranked))
+	a.matchByKey = make(map[string]ports.MatchResult, len(a.ranked))
+	for i, r := range a.ranked {
+		a.filtered[i] = r.Entry
+		a.matchByKey[r.Entry.Key()] = r.Match
+	}
 	if preserveKey != "" {
 		for i, e := range a.filtered {
 			if e.Key() == preserveKey {
@@ -686,7 +697,93 @@ func (a *App) rebuildFiltered(preserveKey string) {
 			}
 		}
 	}
+	a.cursor = 0
+	a.offset = 0
 	a.clampCursor()
+}
+
+func (a *App) matchAt(idx int, e ports.PortEntry) ports.MatchResult {
+	if idx >= 0 && idx < len(a.ranked) {
+		return a.ranked[idx].Match
+	}
+	if a.matchByKey != nil {
+		return a.matchByKey[e.Key()]
+	}
+	return ports.MatchResult{}
+}
+
+func (a *App) currentMatch() ports.MatchResult {
+	if e, ok := a.currentEntry(); ok {
+		return a.matchAt(a.cursor, e)
+	}
+	return ports.MatchResult{}
+}
+
+func (a *App) hasExactPortMatch() bool {
+	for i, e := range a.filtered {
+		if a.matchAt(i, e).Field == ports.MatchPortExact {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) hasTableHintBanner() bool {
+	if a.includeAll || len(a.filtered) == 0 {
+		return false
+	}
+	q := strings.TrimSpace(a.search.Value())
+	if q == "" {
+		return false
+	}
+	_, isPortQuery := ports.ParseSearchPort(q)
+	return isPortQuery && !a.hasExactPortMatch()
+}
+
+func (a *App) listenHintForSearch(maxW int) string {
+	if a.includeAll {
+		return ""
+	}
+	q := strings.TrimSpace(a.search.Value())
+	if q == "" {
+		return ""
+	}
+	port, isPortQuery := ports.ParseSearchPort(q)
+	inSearch := a.mode == modeSearch
+	formatPortMiss := func() string {
+		var msg string
+		if inSearch {
+			msg = fmt.Sprintf("No exact :%d in LISTEN — Enter, then 'l' for ALL", port)
+			if lipgloss.Width(msg) > maxW {
+				msg = fmt.Sprintf("No :%d — Enter, 'l' ALL", port)
+			}
+		} else {
+			msg = fmt.Sprintf("No exact :%d in LISTEN — press 'l' for ALL", port)
+			if lipgloss.Width(msg) > maxW {
+				msg = fmt.Sprintf("No :%d — press 'l' for ALL", port)
+			}
+		}
+		return Truncate(msg, maxW)
+	}
+	if len(a.filtered) == 0 {
+		if isPortQuery {
+			return formatPortMiss()
+		}
+		var msg string
+		if inSearch {
+			msg = "No LISTEN match — Enter, then 'l' for ALL"
+			if lipgloss.Width(msg) > maxW {
+				msg = "No LISTEN — Enter, 'l' ALL"
+			}
+		} else {
+			msg = "No LISTEN match — press 'l' for ALL"
+		}
+		return Truncate(msg, maxW)
+	}
+	if isPortQuery && !a.hasExactPortMatch() {
+		return formatPortMiss()
+	}
+	return ""
 }
 
 func (a *App) moveCursor(delta int) {
@@ -705,10 +802,18 @@ func (a *App) visibleRows() int {
 	}
 	// Overhead: outer border(2) + header(1) + search(2) + table header(1) + footer/toast(2)
 	reserved := 8
+	if a.hasTableHintBanner() {
+		reserved++
+	}
 	if a.showInspector {
 		reserved += 5
-		if e, ok := a.currentEntry(); ok && sanitize.Text(e.ContainerName) != "" {
-			reserved++
+		if e, ok := a.currentEntry(); ok {
+			if sanitize.Text(e.ContainerName) != "" {
+				reserved++
+			}
+			if strings.TrimSpace(a.search.Value()) != "" && MatchFieldLabel(a.currentMatch().Field) != "" {
+				reserved++
+			}
 		}
 	}
 	rows := a.height - reserved
@@ -737,6 +842,10 @@ func (a *App) clampCursor() {
 	}
 	if a.cursor >= a.offset+vis {
 		a.offset = a.cursor - vis + 1
+	}
+	maxOffset := max(0, len(a.filtered)-vis)
+	if a.offset > maxOffset {
+		a.offset = maxOffset
 	}
 	if a.offset < 0 {
 		a.offset = 0
@@ -1033,15 +1142,32 @@ func (a *App) renderTable(width int) string {
 	b.WriteString("\n")
 
 	vis := a.visibleRows()
+	hintMaxW := max(10, contentW-2)
 	if len(a.filtered) == 0 {
-		emptyMsg := Truncate("No matching ports found. Press 'l' to toggle ALL connections or 'r' to refresh.", max(10, contentW-2))
-		empty := a.styles.Muted.Render("  " + emptyMsg)
+		var empty string
+		if hint := a.listenHintForSearch(hintMaxW); hint != "" {
+			empty = a.styles.ToastInfo.Render("  " + hint)
+		} else if strings.TrimSpace(a.search.Value()) != "" {
+			emptyMsg := Truncate("No matching sockets found. Press Esc to clear or 'r' to refresh.", hintMaxW)
+			empty = a.styles.Muted.Render("  " + emptyMsg)
+		} else {
+			emptyMsg := Truncate("No matching ports found. Press 'l' to toggle ALL connections or 'r' to refresh.", hintMaxW)
+			empty = a.styles.Muted.Render("  " + emptyMsg)
+		}
 		b.WriteString(empty)
 		for i := 1; i < vis; i++ {
 			b.WriteString("\n")
 		}
 		return b.String()
 	}
+
+	if hint := a.listenHintForSearch(hintMaxW); hint != "" {
+		b.WriteString(a.styles.ToastInfo.Render("  " + hint))
+		b.WriteString("\n")
+	}
+
+	activeSearch := strings.TrimSpace(a.search.Value()) != ""
+	matchBadgeStyle := lipgloss.NewStyle().Foreground(a.styles.Theme.Yellow)
 
 	end := min(len(a.filtered), a.offset+vis)
 	for i := a.offset; i < end; i++ {
@@ -1100,15 +1226,41 @@ func (a *App) renderTable(width int) string {
 				addr = fmt.Sprintf("%s (%s)", localAddr, status)
 			}
 
-			badge := a.styles.CategoryBadgeMax(e.Category, tag, layout.tagAddrW)
-			servicePart := Truncate(addr, layout.tagAddrW)
-			if badge != "" {
-				badgeW := lipgloss.Width(badge)
-				rem := layout.tagAddrW - badgeW - 1
-				if rem >= 3 {
-					servicePart = badge + " " + a.styles.Muted.Render(Truncate(addr, rem))
+			matchBadgePlain := ""
+			if activeSearch {
+				matchBadgePlain = MatchFieldBadge(a.matchAt(i, e).Field)
+			}
+
+			var servicePart string
+			if matchBadgePlain != "" {
+				mb := matchBadgeStyle.Render(Truncate(matchBadgePlain, layout.tagAddrW))
+				mbW := lipgloss.Width(mb)
+				rem := layout.tagAddrW - mbW - 1
+				if rem < 3 {
+					servicePart = mb
+				} else if badge := a.styles.CategoryBadgeMax(e.Category, tag, rem); badge != "" {
+					rem2 := rem - lipgloss.Width(badge) - 1
+					if rem2 >= 3 && addr != "" {
+						servicePart = mb + " " + badge + " " + a.styles.Muted.Render(Truncate(addr, rem2))
+					} else {
+						servicePart = mb + " " + badge
+					}
+				} else if addr != "" {
+					servicePart = mb + " " + a.styles.Muted.Render(Truncate(addr, rem))
 				} else {
-					servicePart = badge
+					servicePart = mb
+				}
+			} else {
+				badge := a.styles.CategoryBadgeMax(e.Category, tag, layout.tagAddrW)
+				servicePart = Truncate(addr, layout.tagAddrW)
+				if badge != "" {
+					badgeW := lipgloss.Width(badge)
+					rem := layout.tagAddrW - badgeW - 1
+					if rem >= 3 && addr != "" {
+						servicePart = badge + " " + a.styles.Muted.Render(Truncate(addr, rem))
+					} else {
+						servicePart = badge
+					}
 				}
 			}
 			rowCols = append(rowCols, servicePart)
@@ -1204,6 +1356,17 @@ func (a *App) renderInspector(width int) string {
 		title,
 		a.styles.Muted.Render("Cmd: ") + Truncate(cmdText, max(4, contentW-5)),
 	}
+	if strings.TrimSpace(a.search.Value()) != "" {
+		if matchLabel := MatchFieldLabel(a.currentMatch().Field); matchLabel != "" {
+			const label = "Match: "
+			labelW := lipgloss.Width(label)
+			if contentW > labelW+2 {
+				lines = append(lines, a.styles.Muted.Render(label)+lipgloss.NewStyle().Foreground(a.styles.Theme.Yellow).Render(Truncate(matchLabel, contentW-labelW)))
+			} else {
+				lines = append(lines, a.styles.Muted.Render(Truncate(label+matchLabel, contentW)))
+			}
+		}
+	}
 	containerName := sanitize.Text(e.ContainerName)
 	containerImage := sanitize.Text(e.ContainerImage)
 	if containerName != "" {
@@ -1283,12 +1446,16 @@ func (a *App) renderHelpScreen(width int) string {
 	metaSource := Truncate(buildinfo.ShortSourceURL, contentW)
 	metaCopy := Truncate(buildinfo.Copyright, contentW)
 	metaWarranty := Truncate("No warranty. Redistributable under GPL-3.0-only.", contentW)
+	filterDescW := max(1, contentW-18)
+	filterLine1 := "  /               " + Truncate("Filter (:3000, port:, pid:, proc:,", filterDescW)
+	filterLine2 := "                  " + Truncate("tag:, container:, cmd:, addr:)", filterDescW)
 	helpLines := []string{
 		a.styles.TitleBadge.Render("PORTKILL — KEYBINDINGS"),
 		"",
 		"  ↑ / k, ↓ / j    Move cursor",
 		"  g / G           Jump to top / bottom",
-		"  /               Filter by port, name, tag, cmdline",
+		filterLine1,
+		filterLine2,
 		"  esc             Clear filter or selection",
 		"  x / del         Instant kill (graceful -> force)",
 		"  X               Instant tree-kill (process + children)",
