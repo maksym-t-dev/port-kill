@@ -18,6 +18,7 @@ import (
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 )
 
 type mockScanner struct {
@@ -81,6 +82,14 @@ func (m *mockSafeKiller) KillWithOptions(_ context.Context, pid int32, opts proc
 	return res
 }
 
+var (
+	sampleNodePID   = testutil.SafePID(1)
+	sampleParentPID = testutil.SafePID(2)
+	sampleUDPPID    = testutil.SafePID(3)
+	sampleCurlPID   = testutil.SafePID(4)
+	sampleSystemPID = testutil.SafePID(5)
+)
+
 func sampleEntries() []ports.PortEntry {
 	return []ports.PortEntry{
 		{
@@ -89,8 +98,8 @@ func sampleEntries() []ports.PortEntry {
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         1001,
-			PPID:        500,
+			PID:         sampleNodePID,
+			PPID:        sampleParentPID,
 			ParentName:  "powershell.exe",
 			ProcessName: "node.exe",
 			Cmdline:     "node server.js",
@@ -107,7 +116,7 @@ func sampleEntries() []ports.PortEntry {
 			Family:      "IPv4",
 			LocalAddr:   "0.0.0.0",
 			Status:      "NONE",
-			PID:         1002,
+			PID:         sampleUDPPID,
 			ProcessName: "dev-dns.exe",
 			Category:    ports.CategoryOther,
 			IsSystem:    false,
@@ -119,7 +128,7 @@ func sampleEntries() []ports.PortEntry {
 			LocalAddr:   "192.168.1.10",
 			RemoteAddr:  "93.184.216.34:443",
 			Status:      "ESTABLISHED",
-			PID:         1003,
+			PID:         sampleCurlPID,
 			ProcessName: "curl.exe",
 			Category:    ports.CategoryOther,
 			IsSystem:    false,
@@ -130,7 +139,7 @@ func sampleEntries() []ports.PortEntry {
 			Family:       "IPv4",
 			LocalAddr:    "0.0.0.0",
 			Status:       "LISTEN",
-			PID:          880,
+			PID:          sampleSystemPID,
 			ProcessName:  "svchost.exe",
 			Category:     ports.CategorySystem,
 			IsSystem:     true,
@@ -203,7 +212,7 @@ func TestListPorts_AdvancedTabIncludesSystemReadOnly(t *testing.T) {
 
 	var foundSystem bool
 	for _, item := range resp.Items {
-		if item.PID == 880 {
+		if item.PID == sampleSystemPID {
 			foundSystem = true
 			if !item.IsSystem || !item.ReadOnly {
 				t.Fatalf("expected system entry to have IsSystem=true and ReadOnly=true: %+v", item)
@@ -214,7 +223,7 @@ func TestListPorts_AdvancedTabIncludesSystemReadOnly(t *testing.T) {
 		}
 	}
 	if !foundSystem {
-		t.Fatalf("expected system entry PID 880 in advanced tab")
+		t.Fatalf("expected system entry PID %d in advanced tab", sampleSystemPID)
 	}
 }
 
@@ -250,7 +259,7 @@ func TestListPorts_CountsConsistentAcrossDevAndAdvancedTabs(t *testing.T) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, pid := range []int32{1001, 1002, 1003, 880} {
+	for _, pid := range []int32{sampleNodePID, sampleUDPPID, sampleCurlPID, sampleSystemPID} {
 		if _, ok := b.lastEntries[pid]; !ok {
 			t.Fatalf("expected PID %d to be present in lastEntries cache after dev tab scan", pid)
 		}
@@ -274,12 +283,15 @@ func TestListPorts_ScannerError(t *testing.T) {
 }
 
 func TestKillPort_BlocksSystemProcesses(t *testing.T) {
+	cachedSystemPID := testutil.SafePID(11)
+	coreNamePID := testutil.SafePID(12)
+
 	entries := []ports.PortEntry{
 		{
 			Port:        135,
 			Protocol:    ports.ProtoTCP,
 			Status:      "LISTEN",
-			PID:         1200,
+			PID:         cachedSystemPID,
 			ProcessName: "custom-protected.exe",
 			IsSystem:    true,
 		},
@@ -287,7 +299,7 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 			Port:        445,
 			Protocol:    ports.ProtoTCP,
 			Status:      "LISTEN",
-			PID:         1300,
+			PID:         coreNamePID,
 			ProcessName: coreSystemProcessName(),
 			// Intentionally false to prove AssessSafety still protects core OS processes.
 			IsSystem: false,
@@ -303,8 +315,8 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 	}
 
 	protectedPIDs := []int32{
-		1200,               // cached IsSystem=true
-		1300,               // core OS process name caught by AssessSafety
+		cachedSystemPID,    // cached IsSystem=true
+		coreNamePID,        // core OS process name caught by AssessSafety
 		coreSystemPID(),    // core OS kernel/init PID caught by AssessSafety
 		0,                  // System Idle
 		-5,                 // invalid PID
@@ -341,16 +353,16 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 		t.Fatalf("ListPorts failed: %v", err)
 	}
 
-	resp, err := b.KillPort(1001, false, false)
+	resp, err := b.KillPort(sampleNodePID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort graceful unexpected error: %v", err)
 	}
-	if !resp.Success || resp.PID != 1001 || resp.KilledCount != 1 {
+	if !resp.Success || resp.PID != sampleNodePID || resp.KilledCount != 1 {
 		t.Fatalf("unexpected graceful kill response: %+v", resp)
 	}
 
 	killer.result = process.KillResult{KilledCount: 3}
-	treeResp, err := b.KillPort(1001, true, false)
+	treeResp, err := b.KillPort(sampleNodePID, true, false)
 	if err != nil {
 		t.Fatalf("KillPort tree unexpected error: %v", err)
 	}
@@ -366,7 +378,7 @@ func TestKillPort_KillsNormalProcessGracefulAndTree(t *testing.T) {
 	}
 
 	killer.result = process.KillResult{Err: errors.New("permission denied (Run as Administrator)")}
-	failResp, err := b.KillPort(1001, false, false)
+	failResp, err := b.KillPort(sampleNodePID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort error path unexpected err: %v", err)
 	}
@@ -390,6 +402,12 @@ func coreSystemPID() int32 {
 }
 
 func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
+	sysPID := testutil.SafePID(21)
+	deniedErrPID := testutil.SafePID(22)
+	deniedFlagPID := testutil.SafePID(23)
+	missingPID := testutil.SafePID(24)
+	normalPID := testutil.SafePID(25)
+
 	killer := &mockKiller{}
 	b := New(&mockScanner{}, killer, config.Default(), HostHooks{})
 
@@ -397,7 +415,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: coreSystemProcessName()}, nil
 	}
-	sysResp, err := b.KillPort(4242, false, false)
+	sysResp, err := b.KillPort(sysPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached system) unexpected error: %v", err)
 	}
@@ -409,7 +427,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, os.ErrPermission
 	}
-	deniedResp, err := b.KillPort(4243, false, false)
+	deniedResp, err := b.KillPort(deniedErrPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached access denied) unexpected error: %v", err)
 	}
@@ -421,7 +439,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "protected-svc.exe", accessDenied: true}, nil
 	}
-	flagDeniedResp, err := b.KillPort(4244, false, false)
+	flagDeniedResp, err := b.KillPort(deniedFlagPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached accessDenied flag) unexpected error: %v", err)
 	}
@@ -433,7 +451,7 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{notFound: true}, nil
 	}
-	missingResp, err := b.KillPort(4245, false, false)
+	missingResp, err := b.KillPort(missingPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached notFound) unexpected error: %v", err)
 	}
@@ -449,16 +467,18 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "node.exe", createTime: 1700000000000}, nil
 	}
-	okResp, err := b.KillPort(4246, false, false)
+	okResp, err := b.KillPort(normalPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached normal) unexpected error: %v", err)
 	}
-	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != 4246 {
+	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != normalPID {
 		t.Fatalf("expected uncached normal process to be killed, resp=%+v calls=%+v", okResp, killer.calls)
 	}
 }
 
 func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
+	pid := testutil.SafePID(31)
+
 	entries := []ports.PortEntry{
 		{
 			Port:        3000,
@@ -466,7 +486,7 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         2001,
+			PID:         pid,
 			ProcessName: "node.exe",
 			CreateTime:  1700000000000,
 			Category:    ports.CategoryRuntime,
@@ -490,7 +510,7 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 		}, nil
 	}
 
-	reusedResp, err := b.KillPort(2001, false, false)
+	reusedResp, err := b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(reused PID) unexpected error: %v", err)
 	}
@@ -508,7 +528,7 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, os.ErrPermission
 	}
-	deniedResp, err := b.KillPort(2001, false, false)
+	deniedResp, err := b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(reused elevated PID) unexpected error: %v", err)
 	}
@@ -526,16 +546,18 @@ func TestKillPort_BlocksPIDReuseOnCreateTimeMismatch(t *testing.T) {
 			createTime: 1700000000000,
 		}, nil
 	}
-	okResp, err := b.KillPort(2001, false, false)
+	okResp, err := b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(matching CreateTime) unexpected error: %v", err)
 	}
-	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != 2001 {
+	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != pid {
 		t.Fatalf("expected KillPort to succeed when CreateTime matches, resp=%+v calls=%+v", okResp, killer.calls)
 	}
 }
 
 func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T) {
+	pid := testutil.SafePID(32)
+
 	entries := []ports.PortEntry{
 		{
 			Port:        3000,
@@ -543,7 +565,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         3001,
+			PID:         pid,
 			ProcessName: "node.exe",
 			CreateTime:  0,
 			Category:    ports.CategoryRuntime,
@@ -561,7 +583,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{notFound: true}, nil
 	}
-	resp, err := b.KillPort(3001, false, false)
+	resp, err := b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(notFound flag) error: %v", err)
 	}
@@ -572,7 +594,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, errors.New("no such process")
 	}
-	resp, err = b.KillPort(3001, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(notFound err) error: %v", err)
 	}
@@ -584,7 +606,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{}, os.ErrPermission
 	}
-	resp, err = b.KillPort(3001, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(accessDenied err) error: %v", err)
 	}
@@ -595,7 +617,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "node.exe", accessDenied: true}, nil
 	}
-	resp, err = b.KillPort(3001, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(accessDenied flag) error: %v", err)
 	}
@@ -607,7 +629,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "python.exe", createTime: 1700000005000}, nil
 	}
-	resp, err = b.KillPort(3001, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(name mismatch) error: %v", err)
 	}
@@ -623,7 +645,7 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "NODE.EXE", createTime: 1700000005000}, nil
 	}
-	resp, err = b.KillPort(3001, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(matching name) error: %v", err)
 	}
@@ -636,6 +658,8 @@ func TestKillPort_CachedZeroCreateTimeAlwaysInspectsAndFailsClosed(t *testing.T)
 }
 
 func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndNameMismatch(t *testing.T) {
+	pid := testutil.SafePID(33)
+
 	entries := []ports.PortEntry{
 		{
 			Port:        3000,
@@ -643,7 +667,7 @@ func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndN
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         3002,
+			PID:         pid,
 			ProcessName: "node.exe",
 			CreateTime:  1700000002000,
 			Category:    ports.CategoryRuntime,
@@ -661,7 +685,7 @@ func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndN
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "node.exe", createTime: 0}, nil
 	}
-	resp, err := b.KillPort(3002, false, false)
+	resp, err := b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(missing live createTime) error: %v", err)
 	}
@@ -673,7 +697,7 @@ func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndN
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "python.exe", createTime: 1700000002000}, nil
 	}
-	resp, err = b.KillPort(3002, false, false)
+	resp, err = b.KillPort(pid, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(name mismatch) error: %v", err)
 	}
@@ -687,6 +711,9 @@ func TestKillPort_CachedPositiveCreateTimeFailsClosedOnMissingLiveCreateTimeAndN
 }
 
 func TestKillPort_ContainerHostConfirmation(t *testing.T) {
+	cachedDockerPID := testutil.SafePID(41)
+	uncachedDockerPID := testutil.SafePID(42)
+
 	entries := []ports.PortEntry{
 		{
 			Port:          5432,
@@ -694,7 +721,7 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 			Family:        "IPv4",
 			LocalAddr:     "127.0.0.1",
 			Status:        "LISTEN",
-			PID:           4001,
+			PID:           cachedDockerPID,
 			ProcessName:   "com.docker.backend.exe",
 			CreateTime:    1700000003000,
 			Category:      ports.CategoryContainer,
@@ -713,7 +740,7 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "com.docker.backend.exe", createTime: 1700000003000}, nil
 	}
-	resp, err := b.KillPort(4001, false, false)
+	resp, err := b.KillPort(cachedDockerPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(container unconfirmed) error: %v", err)
 	}
@@ -725,11 +752,11 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 	}
 
 	// 2. Cached ContainerHost succeeds when confirmSensitive=true.
-	resp, err = b.KillPort(4001, false, true)
+	resp, err = b.KillPort(cachedDockerPID, false, true)
 	if err != nil {
 		t.Fatalf("KillPort(container confirmed) error: %v", err)
 	}
-	if !resp.Success || len(killer.safeCalls) != 1 || killer.safeCalls[0].pid != 4001 {
+	if !resp.Success || len(killer.safeCalls) != 1 || killer.safeCalls[0].pid != cachedDockerPID {
 		t.Fatalf("expected confirmed container host kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
 	}
 
@@ -737,7 +764,7 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "dockerd", createTime: 1700000004000}, nil
 	}
-	resp, err = b.KillPort(4002, false, false)
+	resp, err = b.KillPort(uncachedDockerPID, false, false)
 	if err != nil {
 		t.Fatalf("KillPort(uncached dockerd unconfirmed) error: %v", err)
 	}
@@ -748,7 +775,7 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 		t.Fatalf("killer must not be called for unconfirmed uncached dockerd, got %+v", killer.safeCalls)
 	}
 
-	resp, err = b.KillPort(4002, true, true)
+	resp, err = b.KillPort(uncachedDockerPID, true, true)
 	if err != nil {
 		t.Fatalf("KillPort(uncached dockerd confirmed) error: %v", err)
 	}
@@ -761,6 +788,8 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 }
 
 func TestKillPort_SafeKillerReceivesExpectedCreateTime(t *testing.T) {
+	pid := testutil.SafePID(51)
+
 	entries := []ports.PortEntry{
 		{
 			Port:        8080,
@@ -768,7 +797,7 @@ func TestKillPort_SafeKillerReceivesExpectedCreateTime(t *testing.T) {
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         5001,
+			PID:         pid,
 			ProcessName: "api.exe",
 			CreateTime:  1700000009999,
 			Category:    ports.CategoryRuntime,
@@ -786,7 +815,7 @@ func TestKillPort_SafeKillerReceivesExpectedCreateTime(t *testing.T) {
 		return processInfo{name: "api.exe", createTime: 1700000009999}, nil
 	}
 
-	resp, err := b.KillPort(5001, true, false)
+	resp, err := b.KillPort(pid, true, false)
 	if err != nil {
 		t.Fatalf("KillPort error: %v", err)
 	}
@@ -799,7 +828,7 @@ func TestKillPort_SafeKillerReceivesExpectedCreateTime(t *testing.T) {
 	if len(killer.safeCalls) != 1 {
 		t.Fatalf("expected 1 safeCall, got %d", len(killer.safeCalls))
 	}
-	if killer.safeCalls[0].pid != 5001 ||
+	if killer.safeCalls[0].pid != pid ||
 		killer.safeCalls[0].opts.Mode != process.ModeTree ||
 		killer.safeCalls[0].opts.ExpectedCreateTime != 1700000009999 {
 		t.Fatalf("unexpected safeKillCall: %+v", killer.safeCalls[0])

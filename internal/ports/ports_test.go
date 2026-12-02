@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 	gonet "github.com/shirou/gopsutil/v4/net"
 )
 
@@ -204,13 +205,13 @@ func TestAssessSafety(t *testing.T) {
 	if sys, _ := AssessSafety(0, "System Idle", false); !sys {
 		t.Fatal("expected PID 0 to be flagged as system")
 	}
-	if sys, _ := AssessSafety(int32(os.Getpid()), "portkill", false); !sys {
-		t.Fatal("expected self PID to be flagged as protected")
+	if sys, reason := AssessSafety(int32(os.Getpid()), "portkill", false); !sys || reason != "PortKill (self)" {
+		t.Fatalf("expected self PID to be flagged as protected with reason %q, got sys=%v reason=%q", "PortKill (self)", sys, reason)
 	}
-	if sys, _ := AssessSafety(12345, "node.exe", true); !sys {
-		t.Fatal("expected accessDenied=true to be flagged as protected")
+	if sys, reason := AssessSafety(testutil.SafePID(1), "node.exe", true); !sys || reason == "PortKill (self)" {
+		t.Fatalf("expected accessDenied=true to be flagged as protected, got sys=%v reason=%q", sys, reason)
 	}
-	if sys, reason := AssessSafety(25000, "node.exe", false); sys {
+	if sys, reason := AssessSafety(testutil.SafePID(2), "node.exe", false); sys {
 		t.Fatalf("expected normal dev process not to be system, got reason=%q", reason)
 	}
 }
@@ -231,8 +232,9 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"wmiprvse.exe",
 		`C:\Windows\System32\svchost.exe`,
 	}
+	winPID := testutil.SafePID(3)
 	for _, proc := range winProcs {
-		if sys, reason := assessSafetyForOS("windows", 9000, proc, false); !sys || reason == "" {
+		if sys, reason := assessSafetyForOS("windows", winPID, proc, false); !sys || reason == "" || reason == "PortKill (self)" {
 			t.Errorf("expected Windows core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
 		}
 	}
@@ -255,8 +257,9 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"/sbin/init",
 		"/usr/lib/systemd/systemd",
 	}
+	unixPID := testutil.SafePID(4)
 	for _, proc := range unixProcs {
-		if sys, reason := assessSafetyForOS("darwin", 9000, proc, false); !sys || reason == "" {
+		if sys, reason := assessSafetyForOS("darwin", unixPID, proc, false); !sys || reason == "" || reason == "PortKill (self)" {
 			t.Errorf("expected Unix/macOS core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
 		}
 	}
@@ -283,9 +286,9 @@ func TestDetectAccessDenied(t *testing.T) {
 		want    bool
 	}{
 		{
-			name:   "createTime access is denied",
-			ctErr:  errors.New("Access is denied."),
-			want:   true,
+			name:  "createTime access is denied",
+			ctErr: errors.New("Access is denied."),
+			want:  true,
 		},
 		{
 			name:   "cmdline access is denied even when name succeeds",
