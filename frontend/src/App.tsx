@@ -24,12 +24,14 @@ import { SettingsView } from "./components/SettingsView";
 import type {
   ActiveTab,
   AppInfoDTO,
+  HiddenPortItem,
   PortItem,
   PortTab,
   SettingsDTO,
   ThemeName,
   ToastState,
 } from "./types";
+import { filterAndRankItems, parseSearchPort } from "./utils/search";
 
 const DEFAULT_SETTINGS: SettingsDTO = {
   hotkey: "Ctrl+Alt+Shift+P",
@@ -39,30 +41,10 @@ const DEFAULT_SETTINGS: SettingsDTO = {
   autostart: false,
 };
 
-function matchesSearch(item: PortItem, query: string): boolean {
-  const q = query.trim().toLowerCase();
-  if (!q) return true;
-  const portQ = q.startsWith(":") ? q.slice(1) : q;
-  return (
-    String(item.port).includes(portQ) ||
-    String(item.pid).includes(q) ||
-    item.process_name.toLowerCase().includes(q) ||
-    (item.tag ? item.tag.toLowerCase().includes(q) : false) ||
-    (item.cmdline ? item.cmdline.toLowerCase().includes(q) : false) ||
-    (item.container_name
-      ? item.container_name.toLowerCase().includes(q)
-      : false) ||
-    (item.container_image
-      ? item.container_image.toLowerCase().includes(q)
-      : false) ||
-    (item.container_id ? item.container_id.toLowerCase().includes(q) : false) ||
-    item.local_addr.toLowerCase().includes(q)
-  );
-}
-
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>("dev");
   const [items, setItems] = useState<PortItem[]>([]);
+  const [hiddenItems, setHiddenItems] = useState<HiddenPortItem[]>([]);
   const [devCount, setDevCount] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
   const [listError, setListError] = useState<string | undefined>(undefined);
@@ -72,6 +54,7 @@ export const App: React.FC = () => {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [settings, setSettings] = useState<SettingsDTO>(DEFAULT_SETTINGS);
+  const [revealAdvancedTab, setRevealAdvancedTab] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfoDTO>(DEFAULT_APP_INFO);
   const [previewTheme, setPreviewTheme] = useState<ThemeName | null>(null);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -137,6 +120,7 @@ export const App: React.FC = () => {
         }
         hasLoadedRef.current = true;
         setItems(res.items ?? []);
+        setHiddenItems(res.hidden_items ?? []);
         setDevCount(res.dev_count ?? 0);
         setTotalCount(res.total_count ?? 0);
         setListError(res.error);
@@ -281,12 +265,15 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const effectiveShowAdvancedTab =
+    settings.show_advanced_tab || revealAdvancedTab;
+
   // If advanced tab gets disabled while viewing it, switch back to dev
   useEffect(() => {
-    if (!settings.show_advanced_tab && activeTab === "advanced") {
+    if (!effectiveShowAdvancedTab && activeTab === "advanced") {
       setActiveTab("dev");
     }
-  }, [settings.show_advanced_tab, activeTab]);
+  }, [effectiveShowAdvancedTab, activeTab]);
 
   // Global keyboard shortcuts: '/' focuses search, 'Esc' clears search or hides popover
   useEffect(() => {
@@ -319,10 +306,31 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab, query]);
 
-  const filteredItems = useMemo(
-    () => items.filter((item) => matchesSearch(item, query)),
+  const rankedItems = useMemo(
+    () => filterAndRankItems(items, query),
     [items, query]
   );
+
+  const hiddenMatches = useMemo<HiddenPortItem[]>(() => {
+    if (activeTab !== "dev" || query.trim() === "" || hiddenItems.length === 0) {
+      return [];
+    }
+    const isPortQuery = parseSearchPort(query) !== null;
+    const hasExactVisiblePort = rankedItems.some(
+      ({ match }) => match.field === "port_exact"
+    );
+    if (rankedItems.length > 0 && (!isPortQuery || hasExactVisiblePort)) {
+      return [];
+    }
+    const matched = filterAndRankItems(hiddenItems, query).filter(
+      ({ match }) => match.field !== ""
+    );
+    const filtered =
+      rankedItems.length > 0
+        ? matched.filter(({ match }) => match.field === "port_exact")
+        : matched;
+    return filtered.map(({ item }) => item);
+  }, [activeTab, hiddenItems, query, rankedItems]);
 
   const handleSelectTab = (tab: ActiveTab) => {
     if (tab !== "settings") {
@@ -331,6 +339,15 @@ export const App: React.FC = () => {
     setExpandedKey(null);
     setActiveTab(tab);
   };
+
+  const handleSwitchToAdvanced = useCallback(() => {
+    if (!settings.show_advanced_tab) {
+      setRevealAdvancedTab(true);
+    }
+    setPreviewTheme(null);
+    setExpandedKey(null);
+    setActiveTab("advanced");
+  }, [settings.show_advanced_tab]);
 
   const handleKill = async (item: PortItem, tree: boolean) => {
     if (item.is_system || item.read_only) {
@@ -376,6 +393,9 @@ export const App: React.FC = () => {
     try {
       const updated = await saveSettings(draft);
       setSettings(updated);
+      if (!updated.show_advanced_tab) {
+        setRevealAdvancedTab(false);
+      }
       setPreviewTheme(null);
       if (updated.hotkey_error) {
         showToast("error", `Saved, but hotkey failed: ${updated.hotkey_error}`);
@@ -435,7 +455,7 @@ export const App: React.FC = () => {
     <div className="pk-shell">
       <Header
         activeTab={activeTab}
-        showAdvancedTab={settings.show_advanced_tab}
+        showAdvancedTab={effectiveShowAdvancedTab}
         devCount={devCount}
         totalCount={totalCount}
         isRefreshing={isRefreshing}
@@ -456,8 +476,8 @@ export const App: React.FC = () => {
           onChange={setQuery}
           placeholder={
             activeTab === "dev"
-              ? "Filter by :port, process, container, tag…"
-              : "Filter all sockets by port, PID, process…"
+              ? "Search port (:3000), name, pid:, cmd:…"
+              : "Search all sockets (:445, pid:, addr:)…"
           }
         />
       )}
@@ -475,7 +495,9 @@ export const App: React.FC = () => {
         ) : (
           <PortList
             tab={activeTab}
-            items={filteredItems}
+            rankedItems={rankedItems}
+            hiddenMatches={hiddenMatches}
+            onSwitchToAdvanced={handleSwitchToAdvanced}
             query={query}
             isLoading={isLoading}
             error={listError}

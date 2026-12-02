@@ -23,7 +23,7 @@
 ## Features
 
 - **Quick CLI Mode** — kill processes by port (`portkill 3000`, `portkill 3000 8080`, `portkill :3000`), tree-kill with children (`-t`), force-kill (`-f`), wait for a port (`portkill wait 3000`), or list active sockets (`portkill ls`, `portkill ls --json`).
-- **Interactive TUI (`portkill`)** — live auto-refresh, live substring filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), quick actions (`o` open URL, `O` open CWD, `y` copy URL, `Y` copy cmdline), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
+- **Interactive TUI (`portkill`)** — live auto-refresh, relevance-ranked field-aware filtering (`/`), multi-select (`Space`), sorting (`s`), process Inspector (`Tab`/`Enter`), quick actions (`o` open URL, `O` open CWD, `y` copy URL, `Y` copy cmdline), and persistent themes (`t`: `tokyo-night`, `catppuccin`, `nord`).
 - **Smart Service, Docker & Kubernetes Detection** — automatically tags common local stacks (`Next.js`, `Vite`, `Astro`, `Angular`, `Django`, `FastAPI`, `Flask`, `Node.js`, `Bun`, `Deno`, `Nginx`, `Caddy`, `Postgres`, `MySQL`, `Redis`, `MongoDB`, `Docker`, `Ollama`, `VS Code`, etc.), enriches published Docker ports via the local Docker Engine socket/pipe (`Docker: <container>` with container image/ID, non-blocking cache & backoff), and parses `kubectl port-forward` targets (`k8s: <target> (<ns>)`) without exposing secret flags.
 - **Instant Kill & Tree-Kill** — kill a single process (`x`) or recursively terminate its entire descendant tree (`X` / `-t`) so wrappers like `npm run dev`, `pnpm`, or `concurrently` leave no orphan processes behind.
   - On **macOS / Linux**, standard kill sends graceful `SIGTERM` first and escalates to `SIGKILL` after 600 ms if the process does not exit (`-f` sends `SIGKILL` immediately).
@@ -153,7 +153,8 @@ portkill wait -p 5432 --host 127.0.0.1 -i 250ms -q
 
 # List active ports
 portkill ls                      # Table of listening ports
-portkill ls 5173                 # Filter by port, process name, or tag
+portkill ls 5173                 # Relevance-ranked filter by port, process name, or tag
+portkill ls -f :3000             # Strict port-only prefix filter (:3000, :3001, ... — never PID/cmdline)
 portkill ls -p node -a           # Filter + include all socket states (ESTABLISHED, CONNECTED, etc.)
 portkill ls --json               # Machine-readable JSON output (alias: portkill list; secret flags/tokens masked)
 portkill ls --json --show-secrets # Include unmasked secret values, tokens, and passwords in command lines
@@ -168,13 +169,25 @@ portkill version                 # Prints version, copyright, license, and sourc
 >
 > **Secret masking:** By default, `portkill ls`, `portkill ls --json`, the TUI Inspector / `Y`, and the Windows Popover mask secret values, tokens, and passwords in process command lines (`***`). Pass `--show-secrets` to `portkill ls` (for example, `portkill ls --show-secrets` or `portkill ls --json --show-secrets`) when unmasked command lines are required.
 
+### Search & Filter Syntax
+
+Search works consistently across `portkill ls` (`-f` / `--filter` / `-p`), the Interactive TUI (`/`), and the Windows Popover search bar:
+
+- **Relevance ranking:** bare queries (such as `3000`) rank **exact port** first, then **port prefix** (`3001`), **tag / process / container**, **PID**, and finally **command line / address / port substring**. In the TUI, relevance takes priority over the active sort column while a search query is non-empty.
+- **Match-reason badges:** weaker non-port hits are labeled explicitly (`[PID]`, `[Cmd]`, `[Addr]`, `[Tag]`, `[Proc]`, `[Ctr]` in TUI; `matched PID`, `matched Cmd`, etc. in the Popover) so you immediately see why a row matched.
+- **Explicit prefixes:**
+  - `:3000` or `port:3000` — strict port-only exact/prefix match (never matches PID, command line, or address).
+  - `127.0.0.1:3000`, `localhost:3000`, `*:3000`, `[::1]:3000` — exact local address + port match.
+  - `pid:`, `proc:`, `tag:`, `container:`, `cmd:`, `addr:` — restrict matching to a single field.
+- **Hidden-port hints:** when a searched port is hidden by the active view filter, PortKill surfaces an actionable hint — a **Switch to Advanced** banner in Popover `Dev Ports` (for protected OS or non-listening sockets), a `press 'l' for ALL` hint in TUI `LISTEN` mode, and `portkill ls -a -p <port>` in human-readable CLI output.
+
 ### Interactive TUI Keyboard Shortcuts
 
 | Key | Action |
 |---|---|
 | `↑` / `k`, `↓` / `j` | Move selection up / down |
 | `g` / `Home`, `G` / `End` | Jump to top / bottom of list |
-| `/` | Live substring filter (port, process, tag, cmdline, address) |
+| `/` | Relevance-ranked filter (`:3000`, `port:`, `pid:`, `proc:`, `tag:`, `cmd:`, `addr:`, `container:`) |
 | `Esc` | Clear filter / clear selection / close modal |
 | `x` / `Delete` | Kill selected process(es) (`SIGTERM`→`SIGKILL` on Unix, immediate on Windows) |
 | `X` | Tree-kill selected process(es) and all descendants |
@@ -194,7 +207,7 @@ portkill version                 # Prints version, copyright, license, and sourc
 
 - **Open / toggle:** click the tray icon, press `Ctrl+Alt+Shift+P`, or re-launch `portkill-tray.exe` (activates the running instance).
 - **Tabs:**
-  - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, shared Docker host daemons, and IDEs.
+  - **Dev Ports** — hides OS background noise; 1-click `Kill` / `Tree` for regular dev servers and 2-step `Confirm?` click-to-arm protection for databases, containers, shared Docker host daemons, and IDEs. Searching for a hidden OS or non-listening port displays an info banner with a one-click **Switch to Advanced** button.
   - **Advanced** — shows all active sockets with strict read-only protection (`🔒 Protected OS`) for Windows system processes.
   - **Settings** — configure global hotkey, theme, refresh interval, Windows autostart, and Advanced tab visibility.
 - **Popover inspector & shortcuts:** `/` focuses search, `Esc` clears search or hides the popover, `Enter` / `Space` expands row details (masked command line, `Container` metadata + quick action buttons: `Open`, `Folder`, `Copy URL`, `Copy Cmd`, `Copy PID`).

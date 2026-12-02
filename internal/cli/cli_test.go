@@ -17,6 +17,7 @@ import (
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/process"
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 )
 
 type mockScanner struct {
@@ -708,4 +709,376 @@ func TestCLIListShowSecretsAndSanitization(t *testing.T) {
 			t.Fatalf("expected sanitized error in stderr, got %q", errOut.String())
 		}
 	})
+}
+
+func TestCLIListFilterStrictPortAndRanking(t *testing.T) {
+	entries := []ports.PortEntry{
+		{
+			Port:        443,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(1),
+			ProcessName: "proxy.exe",
+			Cmdline:     "proxy --upstream=127.0.0.1:3000",
+		},
+		{
+			Port:        80,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         3000,
+			ProcessName: "nginx.exe",
+		},
+		{
+			Port:        13000,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(2),
+			ProcessName: "worker.exe",
+		},
+		{
+			Port:        30002,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(3),
+			ProcessName: "api.exe",
+		},
+		{
+			Port:        30001,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(4),
+			ProcessName: "vite.exe",
+		},
+		{
+			Port:        8080,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(5),
+			ProcessName: "gateway.exe",
+			Tag:         "app-3000",
+		},
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			LocalAddr:   "127.0.0.1",
+			PID:         testutil.SafePID(6),
+			ProcessName: "node.exe",
+			Tag:         "Next.js",
+		},
+	}
+
+	t.Run("-f :3000 matches exact and prefix ports only, excluding PID, cmdline, and substring port", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ls", "-f", ":3000", "--json"},
+			{"ls", "--json", "--filter", ":3000"},
+			{"ls", "-f", "port:3000", "--json"},
+		} {
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d (stderr: %s)", args, code, errOut.String())
+			}
+			var decoded []ports.PortEntry
+			if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+				t.Fatalf("%v: invalid json: %v\n%s", args, err, out.String())
+			}
+			gotPorts := make([]uint32, len(decoded))
+			for i, e := range decoded {
+				gotPorts[i] = e.Port
+			}
+			wantPorts := []uint32{3000, 30001, 30002}
+			if !reflect.DeepEqual(gotPorts, wantPorts) {
+				t.Fatalf("%v: got ports %v, want %v", args, gotPorts, wantPorts)
+			}
+		}
+
+		// Also verify human-readable table excludes PID 3000, cmdline match, and substring port 13000.
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+		if code := r.Run(context.Background(), []string{"ls", "-f", ":3000"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		got := out.String()
+		for _, forbidden := range []string{"nginx.exe", "proxy.exe", "worker.exe", "gateway.exe"} {
+			if strings.Contains(got, forbidden) {
+				t.Fatalf("expected strict port filter to exclude %q, got:\n%s", forbidden, got)
+			}
+		}
+		idx3000 := strings.Index(got, ":3000 ")
+		idx30001 := strings.Index(got, ":30001 ")
+		idx30002 := strings.Index(got, ":30002 ")
+		if idx3000 < 0 || idx30001 < 0 || idx30002 < 0 || !(idx3000 < idx30001 && idx30001 < idx30002) {
+			t.Fatalf("expected :3000 before :30001 before :30002 in table output, got:\n%s", got)
+		}
+	})
+
+	t.Run("-f 3000 ranks exact port before prefix before tag before PID before cmdline/substring", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ls", "-f", "3000", "--json"},
+			{"ls", "--filter", "3000", "--json"},
+			{"ls", "-p", "3000", "--json"},
+			{"ls", "3000", "--json"},
+		} {
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d (stderr: %s)", args, code, errOut.String())
+			}
+			var decoded []ports.PortEntry
+			if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+				t.Fatalf("%v: invalid json: %v\n%s", args, err, out.String())
+			}
+			gotPorts := make([]uint32, len(decoded))
+			for i, e := range decoded {
+				gotPorts[i] = e.Port
+			}
+			// Tier 1: 3000 (exact port)
+			// Tier 2: 30001, 30002 (port prefix, tie-broken by Port ascending)
+			// Tier 3: 8080 (tag match)
+			// Tier 4: 80 (PID 3000)
+			// Tier 5: 443 (cmdline), 13000 (port substring), tie-broken by Port ascending
+			wantPorts := []uint32{3000, 30001, 30002, 8080, 80, 443, 13000}
+			if !reflect.DeepEqual(gotPorts, wantPorts) {
+				t.Fatalf("%v: got ranked ports %v, want %v", args, gotPorts, wantPorts)
+			}
+		}
+
+		// Verify human-readable table respects the same ranked order.
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+		if code := r.Run(context.Background(), []string{"ls", "-f", "3000"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		// 1 header line + 7 data lines
+		if len(lines) != 8 {
+			t.Fatalf("expected 8 output lines (header + 7 rows), got %d:\n%s", len(lines), out.String())
+		}
+		wantPrefixes := []string{":3000 ", ":30001 ", ":30002 ", ":8080 ", ":80 ", ":443 ", ":13000 "}
+		for i, prefix := range wantPrefixes {
+			if !strings.HasPrefix(lines[i+1], prefix) {
+				t.Fatalf("row %d: expected prefix %q, got line %q\nfull output:\n%s", i, prefix, lines[i+1], out.String())
+			}
+		}
+	})
+}
+
+func TestCLIListEmptyStateHints(t *testing.T) {
+	entries := []ports.PortEntry{
+		{Port: 5173, Protocol: ports.ProtoTCP, LocalAddr: "127.0.0.1", PID: testutil.SafePID(10), ProcessName: "vite.exe"},
+	}
+
+	t.Run("port filter without -a suggests portkill ls -a -p <port>", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ls", "-p", "3000"},
+			{"ls", "-f", ":3000"},
+			{"ls", "--filter", "port:3000"},
+			{"ls", "3000"},
+		} {
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d (stderr: %s)", args, code, errOut.String())
+			}
+			got := out.String()
+			if !strings.Contains(got, "portkill ls -a -p 3000") {
+				t.Fatalf("%v: expected hint 'portkill ls -a -p 3000', got %q", args, got)
+			}
+		}
+	})
+
+	t.Run("non-port filter without -a suggests portkill ls -a", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ls", "-f", "postgres"},
+			{"ls", "-p", "proc:redis"},
+		} {
+			out := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     &bytes.Buffer{},
+			}
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d", args, code)
+			}
+			got := out.String()
+			if !strings.Contains(got, "portkill ls -a") {
+				t.Fatalf("%v: expected hint 'portkill ls -a', got %q", args, got)
+			}
+			if strings.Contains(got, "portkill ls -a -p") {
+				t.Fatalf("%v: did not expect port-specific hint for non-port filter, got %q", args, got)
+			}
+		}
+	})
+
+	t.Run("filter with -a does not suggest -a again", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"ls", "-a", "-p", "3000"},
+			{"ls", "-a", "-f", "postgres"},
+		} {
+			out := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{entries: entries},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     &bytes.Buffer{},
+			}
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d", args, code)
+			}
+			got := out.String()
+			if !strings.Contains(got, "No sockets matched") {
+				t.Fatalf("%v: expected 'No sockets matched', got %q", args, got)
+			}
+			if strings.Contains(got, "portkill ls -a") {
+				t.Fatalf("%v: unexpected -a hint when -a is already set: %q", args, got)
+			}
+		}
+	})
+
+	t.Run("unfiltered empty output prints default message", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+		if code := r.Run(context.Background(), []string{"ls"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if strings.TrimSpace(out.String()) != "No active ports found." {
+			t.Fatalf("unexpected empty output: %q", out.String())
+		}
+	})
+
+	t.Run("unmatched filter ANSI sequences are sanitized in hint", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+		}
+		if code := r.Run(context.Background(), []string{"ls", "-f", "redis\x1b[31m"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if strings.Contains(out.String(), "\x1b") {
+			t.Fatalf("expected ANSI sequences stripped from hint, got %q", out.String())
+		}
+	})
+}
+
+func TestCLIListJSONEmptyRemainsStrictJSON(t *testing.T) {
+	entries := []ports.PortEntry{
+		{Port: 5173, Protocol: ports.ProtoTCP, LocalAddr: "127.0.0.1", PID: testutil.SafePID(20), ProcessName: "vite.exe"},
+	}
+
+	for _, args := range [][]string{
+		{"ls", "--json"},
+		{"ls", "--json", "-p", "3000"},
+		{"ls", "--json", "-f", ":3000"},
+		{"ls", "--json", "-f", "postgres"},
+		{"ls", "-a", "--json", "-p", "3000"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			scanner := &mockScanner{entries: entries}
+			if len(args) == 2 {
+				scanner = &mockScanner{}
+			}
+			out := &bytes.Buffer{}
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: scanner,
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     out,
+				Err:     errOut,
+			}
+
+			code := r.Run(context.Background(), args)
+			if code != 0 {
+				t.Fatalf("%v: expected exit 0, got %d (stderr: %s)", args, code, errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("%v: expected empty stderr, got %q", args, errOut.String())
+			}
+			if strings.TrimSpace(out.String()) != "[]" {
+				t.Fatalf("%v: expected strict '[]' JSON output without hints, got %q", args, out.String())
+			}
+			var decoded []ports.PortEntry
+			if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+				t.Fatalf("%v: invalid json: %v\n%s", args, err, out.String())
+			}
+			if len(decoded) != 0 {
+				t.Fatalf("%v: expected 0 entries, got %+v", args, decoded)
+			}
+		})
+	}
+}
+
+func TestCLIUsageDocumentsFilterSyntax(t *testing.T) {
+	out := &bytes.Buffer{}
+	r := &Runner{
+		Scanner: &mockScanner{},
+		Killer:  &mockKiller{},
+		Config:  config.Default(),
+		Out:     out,
+		Err:     &bytes.Buffer{},
+	}
+
+	if code := r.Run(context.Background(), []string{"help"}); code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	usage := out.String()
+	for _, token := range []string{":3000", "port:", "pid:", "proc:", "tag:", "cmd:", "addr:", "container:"} {
+		if !strings.Contains(usage, token) {
+			t.Fatalf("expected filter syntax token %q in usage output:\n%s", token, usage)
+		}
+	}
 }

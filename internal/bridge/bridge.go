@@ -65,12 +65,31 @@ type PortItem struct {
 	LocalURL        string  `json:"local_url,omitempty"`
 }
 
+// HiddenPortItem is a lightweight summary of a socket hidden from the Dev Ports tab
+// (either a protected system listener or a non-listening socket) for search hints.
+type HiddenPortItem struct {
+	Port           uint32 `json:"port"`
+	Protocol       string `json:"protocol"`
+	LocalAddr      string `json:"local_addr"`
+	RemoteAddr     string `json:"remote_addr,omitempty"`
+	Status         string `json:"status"`
+	PID            int32  `json:"pid"`
+	ProcessName    string `json:"process_name"`
+	Tag            string `json:"tag,omitempty"`
+	IsSystem       bool   `json:"is_system"`
+	SystemReason   string `json:"system_reason,omitempty"`
+	ContainerName  string `json:"container_name,omitempty"`
+	ContainerImage string `json:"container_image,omitempty"`
+	ContainerID    string `json:"container_id,omitempty"`
+}
+
 // PortListResponse wraps the scanned port list and counts for the popover UI.
 type PortListResponse struct {
-	Items      []PortItem `json:"items"`
-	DevCount   int        `json:"dev_count"`
-	TotalCount int        `json:"total_count"`
-	Error      string     `json:"error,omitempty"`
+	Items       []PortItem       `json:"items"`
+	HiddenItems []HiddenPortItem `json:"hidden_items,omitempty"`
+	DevCount    int              `json:"dev_count"`
+	TotalCount  int              `json:"total_count"`
+	Error       string           `json:"error,omitempty"`
 }
 
 // KillResponse describes the outcome of a process termination request from the UI.
@@ -194,6 +213,7 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 	nextFolders := make(map[string]struct{})
 	checkedFolders := make(map[string]struct{})
 	items := make([]PortItem, 0, len(entries))
+	var hiddenItems []HiddenPortItem
 	devCount := 0
 
 	for _, e := range entries {
@@ -219,6 +239,7 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 					nextURLs[u] = struct{}{}
 				}
 			}
+			hiddenItems = append(hiddenItems, toHiddenPortItem(e))
 			continue
 		}
 
@@ -240,9 +261,10 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 	}
 
 	return PortListResponse{
-		Items:      items,
-		DevCount:   devCount,
-		TotalCount: len(entries),
+		Items:       items,
+		HiddenItems: hiddenItems,
+		DevCount:    devCount,
+		TotalCount:  len(entries),
 	}, nil
 }
 
@@ -698,6 +720,24 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 		ContainerImage:  sanitize.Text(e.ContainerImage),
 		ContainerHost:   e.ContainerHost,
 		LocalURL:        localURL,
+	}
+}
+
+func toHiddenPortItem(e ports.PortEntry) HiddenPortItem {
+	return HiddenPortItem{
+		Port:           e.Port,
+		Protocol:       sanitize.Text(string(e.Protocol)),
+		LocalAddr:      sanitize.Text(e.LocalAddr),
+		RemoteAddr:     sanitize.Text(e.RemoteAddr),
+		Status:         sanitize.Text(e.Status),
+		PID:            e.PID,
+		ProcessName:    sanitize.Text(e.ProcessName),
+		Tag:            sanitize.Text(e.Tag),
+		IsSystem:       e.IsSystem,
+		SystemReason:   sanitize.Text(e.SystemReason),
+		ContainerName:  sanitize.Text(e.ContainerName),
+		ContainerImage: sanitize.Text(e.ContainerImage),
+		ContainerID:    sanitize.Text(e.ContainerID),
 	}
 }
 

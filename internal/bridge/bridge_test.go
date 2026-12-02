@@ -1015,3 +1015,173 @@ func TestBridgeGetAppInfo(t *testing.T) {
 		t.Fatalf("unexpected SourceURL: %q", info.SourceURL)
 	}
 }
+
+func TestListPorts_HiddenItemsInDevAndEmptyInAdvanced(t *testing.T) {
+	visibleDir := t.TempDir()
+	hiddenDir := t.TempDir()
+	dirtyPID := testutil.SafePID(6)
+
+	dirtyEntries := sampleEntries()
+	dirtyEntries[0].Cwd = visibleDir
+	dirtyEntries = append(dirtyEntries, ports.PortEntry{
+		Port:           5432,
+		Protocol:       ports.Protocol("TCP\x1b[31m\x1b[0m"),
+		Family:         "IPv4",
+		LocalAddr:      "127.0.0.1\x07",
+		RemoteAddr:     "127.0.0.1:59000\u202e",
+		Status:         "TIME_WAIT\n",
+		PID:            dirtyPID,
+		ProcessName:    "pg\x1b[31m-client\x1b[0m.exe",
+		Cmdline:        "psql --password=supersecret",
+		Exe:            `C:\Program Files\pg\psql.exe`,
+		Cwd:            hiddenDir,
+		Tag:            "Postgres\u202e",
+		Category:       ports.CategoryDB,
+		IsSystem:       true,
+		SystemReason:   "Protected\nService",
+		ContainerName:  "db\x1b[1m-1\x1b[0m",
+		ContainerImage: "postgres:16\x07",
+		ContainerID:    "abc123\x1b[2J",
+	})
+
+	scanner := &mockScanner{entries: dirtyEntries}
+	b := New(scanner, &mockKiller{}, config.Default(), HostHooks{})
+
+	devResp, err := b.ListPorts("dev")
+	if err != nil {
+		t.Fatalf("ListPorts(dev) unexpected error: %v", err)
+	}
+	if len(devResp.Items) != 2 {
+		t.Fatalf("expected 2 visible dev items, got %d", len(devResp.Items))
+	}
+	if devResp.DevCount != 2 || devResp.TotalCount != 5 {
+		t.Fatalf("unexpected counts: dev=%d total=%d", devResp.DevCount, devResp.TotalCount)
+	}
+	if len(devResp.HiddenItems) != 3 {
+		t.Fatalf("expected 3 hidden items (curl ESTABLISHED, svchost system LISTEN, pg TIME_WAIT), got %d", len(devResp.HiddenItems))
+	}
+
+	b.mu.Lock()
+	devCacheCount := len(b.lastEntries)
+	devAllowedURLs := make(map[string]struct{}, len(b.allowedURLs))
+	for k := range b.allowedURLs {
+		devAllowedURLs[k] = struct{}{}
+	}
+	devAllowedFolders := make(map[string]struct{}, len(b.allowedFolders))
+	for k := range b.allowedFolders {
+		devAllowedFolders[k] = struct{}{}
+	}
+	b.mu.Unlock()
+
+	if devCacheCount != 5 {
+		t.Fatalf("expected 5 cached PIDs in lastEntries after dev scan, got %d", devCacheCount)
+	}
+	if _, ok := devAllowedURLs["http://localhost:3000"]; !ok {
+		t.Fatalf("expected visible dev URL in allowedURLs, got %+v", devAllowedURLs)
+	}
+	if _, ok := devAllowedURLs["http://localhost:135"]; !ok {
+		t.Fatalf("expected hidden listening system URL in allowedURLs, got %+v", devAllowedURLs)
+	}
+	if _, ok := devAllowedFolders[filepath.Clean(visibleDir)]; !ok {
+		t.Fatalf("expected visible Cwd in allowedFolders, got %+v", devAllowedFolders)
+	}
+	if _, ok := devAllowedFolders[filepath.Clean(hiddenDir)]; !ok {
+		t.Fatalf("expected hidden Cwd in allowedFolders, got %+v", devAllowedFolders)
+	}
+
+	byPID := make(map[int32]HiddenPortItem, len(devResp.HiddenItems))
+	for _, h := range devResp.HiddenItems {
+		byPID[h.PID] = h
+	}
+	if _, ok := byPID[sampleNodePID]; ok {
+		t.Fatalf("visible dev node PID %d must not appear in HiddenItems", sampleNodePID)
+	}
+	if _, ok := byPID[sampleUDPPID]; ok {
+		t.Fatalf("visible dev UDP PID %d must not appear in HiddenItems", sampleUDPPID)
+	}
+	if _, ok := byPID[sampleCurlPID]; !ok {
+		t.Fatalf("expected non-listening curl PID %d in HiddenItems", sampleCurlPID)
+	}
+	if sys, ok := byPID[sampleSystemPID]; !ok || !sys.IsSystem || sys.SystemReason != "Windows Service Host" {
+		t.Fatalf("expected system svchost PID %d in HiddenItems, got %+v", sampleSystemPID, sys)
+	}
+
+	dirtyHidden, ok := byPID[dirtyPID]
+	if !ok {
+		t.Fatalf("expected dirty hidden entry in HiddenItems")
+	}
+	if dirtyHidden.Protocol != "TCP" || dirtyHidden.LocalAddr != "127.0.0.1" ||
+		dirtyHidden.RemoteAddr != "127.0.0.1:59000" || dirtyHidden.Status != "TIME_WAIT " {
+		t.Fatalf("expected sanitized network fields, got %+v", dirtyHidden)
+	}
+	if dirtyHidden.ProcessName != "pg-client.exe" {
+		t.Fatalf("expected sanitized ProcessName, got %q", dirtyHidden.ProcessName)
+	}
+	if dirtyHidden.Tag != "Postgres" {
+		t.Fatalf("expected sanitized Tag, got %q", dirtyHidden.Tag)
+	}
+	if dirtyHidden.SystemReason != "Protected Service" {
+		t.Fatalf("expected sanitized SystemReason, got %q", dirtyHidden.SystemReason)
+	}
+	if dirtyHidden.ContainerName != "db-1" || dirtyHidden.ContainerImage != "postgres:16" || dirtyHidden.ContainerID != "abc123" {
+		t.Fatalf("expected sanitized container fields, got %+v", dirtyHidden)
+	}
+
+	raw, err := json.Marshal(dirtyHidden)
+	if err != nil {
+		t.Fatalf("json.Marshal(HiddenPortItem) failed: %v", err)
+	}
+	rawStr := string(raw)
+	for _, forbidden := range []string{`"cmdline"`, `"exe"`, `"cwd"`, `"local_url"`, `"url"`, "supersecret"} {
+		if strings.Contains(rawStr, forbidden) {
+			t.Fatalf("HiddenPortItem JSON must not contain %s: %s", forbidden, rawStr)
+		}
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(HiddenPortItem) failed: %v", err)
+	}
+	expectedKeys := []string{
+		"port", "protocol", "local_addr", "remote_addr", "status", "pid",
+		"process_name", "tag", "is_system", "system_reason",
+		"container_name", "container_image", "container_id",
+	}
+	if len(decoded) != len(expectedKeys) {
+		t.Fatalf("expected %d JSON keys on HiddenPortItem, got %d: %s", len(expectedKeys), len(decoded), rawStr)
+	}
+	for _, key := range expectedKeys {
+		if _, exists := decoded[key]; !exists {
+			t.Fatalf("expected JSON key %q on HiddenPortItem: %s", key, rawStr)
+		}
+	}
+
+	advResp, err := b.ListPorts("advanced")
+	if err != nil {
+		t.Fatalf("ListPorts(advanced) unexpected error: %v", err)
+	}
+	if advResp.HiddenItems != nil {
+		t.Fatalf("expected nil HiddenItems for advanced tab, got %+v", advResp.HiddenItems)
+	}
+	if advResp.DevCount != devResp.DevCount || advResp.TotalCount != devResp.TotalCount {
+		t.Fatalf("expected identical counts between dev and advanced tabs: dev=(%d,%d) adv=(%d,%d)",
+			devResp.DevCount, devResp.TotalCount, advResp.DevCount, advResp.TotalCount)
+	}
+
+	advRaw, err := json.Marshal(advResp)
+	if err != nil {
+		t.Fatalf("json.Marshal(advResp) failed: %v", err)
+	}
+	if strings.Contains(string(advRaw), `"hidden_items"`) {
+		t.Fatalf("expected hidden_items omitted from advanced tab JSON: %s", string(advRaw))
+	}
+
+	b.mu.Lock()
+	advCacheCount := len(b.lastEntries)
+	advURLCount := len(b.allowedURLs)
+	advFolderCount := len(b.allowedFolders)
+	b.mu.Unlock()
+	if advCacheCount != devCacheCount || advURLCount != len(devAllowedURLs) || advFolderCount != len(devAllowedFolders) {
+		t.Fatalf("expected identical cache/allowlist state between dev and advanced: dev=(%d,%d,%d) adv=(%d,%d,%d)",
+			devCacheCount, len(devAllowedURLs), len(devAllowedFolders), advCacheCount, advURLCount, advFolderCount)
+	}
+}

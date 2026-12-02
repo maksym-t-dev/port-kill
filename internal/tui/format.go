@@ -44,41 +44,112 @@ func (s SortField) Next() SortField {
 	return (s + 1) % 4
 }
 
-// FilterAndSort filters entries by query and sorts them according to field.
-func FilterAndSort(entries []ports.PortEntry, query string, field SortField) []ports.PortEntry {
-	out := make([]ports.PortEntry, 0, len(entries))
+// RankedEntry pairs a PortEntry with its search MatchResult.
+type RankedEntry struct {
+	Entry ports.PortEntry
+	Match ports.MatchResult
+}
+
+// FilterAndRank filters entries by query and sorts them by relevance tier when
+// a search query is active, breaking ties using field, then Port, Protocol, PID.
+func FilterAndRank(entries []ports.PortEntry, query string, field SortField) []RankedEntry {
+	out := make([]RankedEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.MatchesQuery(query) {
-			out = append(out, e)
+		if m := e.MatchQuery(query); m.Matched {
+			out = append(out, RankedEntry{Entry: e, Match: m})
 		}
 	}
 
+	activeSearch := strings.TrimSpace(query) != ""
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
+		if activeSearch && a.Match.Tier != b.Match.Tier {
+			return a.Match.Tier < b.Match.Tier
+		}
 		switch field {
 		case SortCPU:
-			if a.CPUPercent != b.CPUPercent {
-				return a.CPUPercent > b.CPUPercent
+			if a.Entry.CPUPercent != b.Entry.CPUPercent {
+				return a.Entry.CPUPercent > b.Entry.CPUPercent
 			}
 		case SortMemory:
-			if a.MemoryRSS != b.MemoryRSS {
-				return a.MemoryRSS > b.MemoryRSS
+			if a.Entry.MemoryRSS != b.Entry.MemoryRSS {
+				return a.Entry.MemoryRSS > b.Entry.MemoryRSS
 			}
 		case SortPID:
-			if a.PID != b.PID {
-				return a.PID < b.PID
+			if a.Entry.PID != b.Entry.PID {
+				return a.Entry.PID < b.Entry.PID
 			}
 		}
-		if a.Port != b.Port {
-			return a.Port < b.Port
+		if a.Entry.Port != b.Entry.Port {
+			return a.Entry.Port < b.Entry.Port
 		}
-		if a.Protocol != b.Protocol {
-			return a.Protocol < b.Protocol
+		if a.Entry.Protocol != b.Entry.Protocol {
+			return a.Entry.Protocol < b.Entry.Protocol
 		}
-		return a.PID < b.PID
+		return a.Entry.PID < b.Entry.PID
 	})
 
 	return out
+}
+
+// FilterAndSort filters entries by query and sorts them according to field.
+func FilterAndSort(entries []ports.PortEntry, query string, field SortField) []ports.PortEntry {
+	ranked := FilterAndRank(entries, query, field)
+	out := make([]ports.PortEntry, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.Entry
+	}
+	return out
+}
+
+// MatchFieldBadge returns a compact badge indicating why a row matched during
+// search, or "" for exact/prefix port matches and empty fields.
+func MatchFieldBadge(field ports.MatchField) string {
+	switch field {
+	case ports.MatchPID:
+		return "[PID]"
+	case ports.MatchCmdline:
+		return "[Cmd]"
+	case ports.MatchAddr:
+		return "[Addr]"
+	case ports.MatchTag:
+		return "[Tag]"
+	case ports.MatchProcess:
+		return "[Proc]"
+	case ports.MatchContainer:
+		return "[Ctr]"
+	case ports.MatchPortSub:
+		return "[Port]"
+	default:
+		return ""
+	}
+}
+
+// MatchFieldLabel returns a human-readable label for a search MatchField
+// suitable for the inspector panel, or "" when no field matched.
+func MatchFieldLabel(field ports.MatchField) string {
+	switch field {
+	case ports.MatchPortExact:
+		return "port (exact)"
+	case ports.MatchPortPref:
+		return "port (prefix)"
+	case ports.MatchPortSub:
+		return "port (substring)"
+	case ports.MatchTag:
+		return "tag"
+	case ports.MatchProcess:
+		return "process"
+	case ports.MatchContainer:
+		return "container"
+	case ports.MatchPID:
+		return "PID"
+	case ports.MatchAddr:
+		return "address"
+	case ports.MatchCmdline:
+		return "cmdline"
+	default:
+		return ""
+	}
 }
 
 func FormatBytes(b uint64) string {

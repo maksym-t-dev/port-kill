@@ -3,13 +3,16 @@
 // See LICENSE and NOTICE for license details and additional terms.
 
 import React from "react";
-import type { PortItem, PortTab } from "../types";
+import type { HiddenPortItem, PortItem, PortTab } from "../types";
+import type { SearchMatchResult } from "../utils/search";
 import { InfoIcon } from "./Icons";
 import { PortRow } from "./PortRow";
 
 interface PortListProps {
   tab: PortTab;
-  items: PortItem[];
+  rankedItems: Array<{ item: PortItem; match: SearchMatchResult }>;
+  hiddenMatches: HiddenPortItem[];
+  onSwitchToAdvanced: () => void;
   query: string;
   isLoading: boolean;
   error?: string;
@@ -22,9 +25,35 @@ interface PortListProps {
   onCopyError: (msg: string) => void;
 }
 
+function formatHiddenReason(item: HiddenPortItem): string {
+  if (item.is_system) {
+    return item.system_reason || "Protected OS";
+  }
+  const status = (item.status || "").trim();
+  if (!status || status === "NONE") {
+    return "non-listening";
+  }
+  if (status !== "LISTEN") {
+    return status;
+  }
+  return "filtered from Dev";
+}
+
+function formatHiddenSummary(hiddenMatches: HiddenPortItem[]): string {
+  const first = hiddenMatches[0];
+  const proc = first.process_name || "unknown";
+  const reason = formatHiddenReason(first);
+  if (hiddenMatches.length === 1) {
+    return `Port :${first.port} (${proc} · ${reason}) is hidden in Dev.`;
+  }
+  return `${hiddenMatches.length} hidden matches in Advanced (e.g. :${first.port} · ${proc}, ${reason}).`;
+}
+
 export const PortList: React.FC<PortListProps> = ({
   tab,
-  items,
+  rankedItems,
+  hiddenMatches,
+  onSwitchToAdvanced,
   query,
   isLoading,
   error,
@@ -36,6 +65,10 @@ export const PortList: React.FC<PortListProps> = ({
   onOpenFolder,
   onCopyError,
 }) => {
+  const hasQuery = query.trim() !== "";
+  const showHiddenBanner =
+    tab === "dev" && hasQuery && hiddenMatches.length > 0;
+
   return (
     <div>
       {tab === "advanced" && (
@@ -59,30 +92,55 @@ export const PortList: React.FC<PortListProps> = ({
         </div>
       )}
 
-      {isLoading && items.length === 0 ? (
+      {showHiddenBanner && (
+        <div className="pk-banner pk-banner-info" role="status">
+          <span className="pk-banner-icon">
+            <InfoIcon size={14} />
+          </span>
+          <div className="pk-banner-body">
+            <span>{formatHiddenSummary(hiddenMatches)}</span>
+            <button
+              type="button"
+              className="pk-banner-btn"
+              onClick={onSwitchToAdvanced}
+            >
+              Switch to Advanced
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isLoading && rankedItems.length === 0 ? (
         <div className="pk-empty">
           <div className="pk-empty-title">Scanning active ports…</div>
           <div className="pk-empty-sub">Collecting local socket and process metadata.</div>
         </div>
-      ) : items.length === 0 ? (
+      ) : rankedItems.length === 0 ? (
         <div className="pk-empty">
           <div className="pk-empty-title">
-            {query.trim() ? "No matching ports" : "No active ports"}
+            {showHiddenBanner
+              ? "No matching Dev ports"
+              : hasQuery
+                ? "No matching ports"
+                : "No active ports"}
           </div>
           <div className="pk-empty-sub">
-            {query.trim()
-              ? `No processes matched "${query.trim()}". Press Esc to clear.`
-              : tab === "dev"
-                ? "No local developer servers are currently listening."
-                : "No sockets returned by scanner."}
+            {showHiddenBanner
+              ? "Switch to Advanced above to inspect hidden matches, or press Esc to clear."
+              : hasQuery
+                ? `No processes matched "${query.trim()}". Press Esc to clear.`
+                : tab === "dev"
+                  ? "No local developer servers are currently listening."
+                  : "No sockets returned by scanner."}
           </div>
         </div>
       ) : (
         <div className="pk-list">
-          {items.map((item) => (
+          {rankedItems.map(({ item, match }) => (
             <PortRow
               key={item.key}
               item={item}
+              matchField={hasQuery ? match.field : ""}
               isExpanded={expandedKey === item.key}
               isKilling={killingPids.has(item.pid)}
               onToggleExpand={onToggleExpand}
