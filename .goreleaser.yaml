@@ -54,6 +54,7 @@ archives:
           - zip
     files:
       - README.md
+      - CHANGELOG.md
       - LICENSE
       - NOTICE
       - src: build/THIRD_PARTY_LICENSES.txt
@@ -62,6 +63,9 @@ archives:
 
 checksum:
   name_template: "checksums.txt"
+
+release:
+  prerelease: auto
 
 changelog:
   sort: asc
