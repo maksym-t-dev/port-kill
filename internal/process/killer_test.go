@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 	goprocess "github.com/shirou/gopsutil/v4/process"
 )
 
@@ -89,6 +90,10 @@ func TestKillerTerminatesSubprocess(t *testing.T) {
 }
 
 func TestKillTreeIgnoresAlreadyExitedRoot(t *testing.T) {
+	rootPID := testutil.SafePID(1)
+	child1 := testutil.SafePID(2)
+	child2 := testutil.SafePID(3)
+
 	tests := []struct {
 		name       string
 		order      []int32
@@ -98,49 +103,49 @@ func TestKillTreeIgnoresAlreadyExitedRoot(t *testing.T) {
 	}{
 		{
 			name:       "root already exited with ErrorProcessNotRunning after child killed",
-			order:      []int32{2002, 1001},
+			order:      []int32{child1, rootPID},
 			rootErr:    goprocess.ErrorProcessNotRunning,
 			wantKilled: 1,
 			wantErr:    false,
 		},
 		{
 			name:       "root already exited with os.ErrProcessDone after child killed",
-			order:      []int32{2002, 1001},
+			order:      []int32{child1, rootPID},
 			rootErr:    os.ErrProcessDone,
 			wantKilled: 1,
 			wantErr:    false,
 		},
 		{
 			name:       "root already exited with not found error",
-			order:      []int32{2002, 2003, 1001},
+			order:      []int32{child1, child2, rootPID},
 			rootErr:    errors.New("process not found"),
 			wantKilled: 2,
 			wantErr:    false,
 		},
 		{
 			name:       "root already exited with process already finished",
-			order:      []int32{2002, 1001},
+			order:      []int32{child1, rootPID},
 			rootErr:    errors.New("os: process already finished"),
 			wantKilled: 1,
 			wantErr:    false,
 		},
 		{
 			name:       "root already dead with no children",
-			order:      []int32{1001},
+			order:      []int32{rootPID},
 			rootErr:    goprocess.ErrorProcessNotRunning,
 			wantKilled: 0,
 			wantErr:    false,
 		},
 		{
 			name:       "root permission denied is still reported after child killed",
-			order:      []int32{2002, 1001},
+			order:      []int32{child1, rootPID},
 			rootErr:    errors.New("access is denied"),
 			wantKilled: 1,
 			wantErr:    true,
 		},
 		{
 			name:       "root permission denied with no children is reported",
-			order:      []int32{1001},
+			order:      []int32{rootPID},
 			rootErr:    errors.New("operation not permitted"),
 			wantKilled: 0,
 			wantErr:    true,
@@ -154,13 +159,13 @@ func TestKillTreeIgnoresAlreadyExitedRoot(t *testing.T) {
 				return tc.order
 			}
 			killFn := func(_ context.Context, pid int32, _ bool) error {
-				if pid == 1001 {
+				if pid == rootPID {
 					return tc.rootErr
 				}
 				return nil
 			}
 
-			gotKilled, err := killTreeWith(ctx, 1001, collectFn, killFn)
+			gotKilled, err := killTreeWith(ctx, rootPID, collectFn, killFn)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("killTreeWith() error = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -292,26 +297,30 @@ func TestSafeKillerVerifiesExpectedCreateTime(t *testing.T) {
 
 func TestCollectPostOrderPIDsFiltersOlderAndUnverifiedChildren(t *testing.T) {
 	ctx := context.Background()
-	const rootPID = int32(100)
+	rootPID := testutil.SafePID(10)
+	childA := testutil.SafePID(11)
+	reusedChild := testutil.SafePID(12)
+	deniedChild := testutil.SafePID(13)
+	grandchild := testutil.SafePID(14)
 	const rootCT = int64(50_000)
 
 	listPPIDs := func(_ context.Context) (map[int32][]int32, error) {
 		return map[int32][]int32{
-			100: {200, 201, 202},
-			200: {300},
+			rootPID: {childA, reusedChild, deniedChild},
+			childA:  {grandchild},
 		}, nil
 	}
 	getCT := func(_ context.Context, pid int32) (int64, error) {
 		switch pid {
-		case 100:
+		case rootPID:
 			return rootCT, nil
-		case 200:
+		case childA:
 			return rootCT + 50, nil
-		case 300:
+		case grandchild:
 			return rootCT + 100, nil
-		case 201:
+		case reusedChild:
 			return rootCT - 5000, nil // older reused PID (>1s older than root)
-		case 202:
+		case deniedChild:
 			return 0, errors.New("access denied") // unverified child
 		default:
 			return 0, nil
@@ -319,7 +328,7 @@ func TestCollectPostOrderPIDsFiltersOlderAndUnverifiedChildren(t *testing.T) {
 	}
 
 	got := collectPostOrderPIDsWith(ctx, rootPID, listPPIDs, getCT)
-	if len(got) != 3 || got[0] != 300 || got[1] != 200 || got[2] != 100 {
+	if len(got) != 3 || got[0] != grandchild || got[1] != childA || got[2] != rootPID {
 		t.Fatalf("unexpected filtered post-order PIDs: %v", got)
 	}
 
@@ -338,23 +347,26 @@ func TestCollectPostOrderPIDsFiltersOlderAndUnverifiedChildren(t *testing.T) {
 
 func TestKillTreeSkipsProtectedAndEscalatesUnixSurvivors(t *testing.T) {
 	ctx := context.Background()
+	rootPID := testutil.SafePID(20)
+	stubbornChild := testutil.SafePID(21)
+	protectedChild := testutil.SafePID(22)
 	var termCalls, forceCalls []int32
 
 	ops := treeKillOps{
 		goos:        "linux",
 		graceWindow: 60 * time.Millisecond,
 		collectFn: func(_ context.Context, _ int32) []int32 {
-			return []int32{200, 201, 100} // 201 protected, 200 stubborn, 100 exits cleanly
+			return []int32{stubbornChild, protectedChild, rootPID} // protectedChild protected, stubbornChild stubborn, rootPID exits cleanly
 		},
 		safetyFn: func(_ context.Context, pid int32) bool {
-			return pid == 201
+			return pid == protectedChild
 		},
 		termFn: func(_ context.Context, pid int32) error {
 			termCalls = append(termCalls, pid)
 			return nil
 		},
 		runningFn: func(_ context.Context, pid int32) (bool, error) {
-			return pid == 200, nil // only 200 survives SIGTERM
+			return pid == stubbornChild, nil // only stubbornChild survives SIGTERM
 		},
 		forceFn: func(_ context.Context, pid int32) error {
 			forceCalls = append(forceCalls, pid)
@@ -362,17 +374,17 @@ func TestKillTreeSkipsProtectedAndEscalatesUnixSurvivors(t *testing.T) {
 		},
 	}
 
-	killed, err := killTreeWithOps(ctx, 100, ops)
+	killed, err := killTreeWithOps(ctx, rootPID, ops)
 	if err != nil {
 		t.Fatalf("killTreeWithOps unexpected error: %v", err)
 	}
 	if killed != 2 {
-		t.Fatalf("expected 2 killed processes (100 + 200, skipping protected 201), got %d", killed)
+		t.Fatalf("expected 2 killed processes (root %d + stubborn %d, skipping protected %d), got %d", rootPID, stubbornChild, protectedChild, killed)
 	}
-	if len(termCalls) != 2 || termCalls[0] != 200 || termCalls[1] != 100 {
+	if len(termCalls) != 2 || termCalls[0] != stubbornChild || termCalls[1] != rootPID {
 		t.Fatalf("unexpected SIGTERM targets: %v", termCalls)
 	}
-	if len(forceCalls) != 1 || forceCalls[0] != 200 {
-		t.Fatalf("expected SIGKILL only for survivor 200, got %v", forceCalls)
+	if len(forceCalls) != 1 || forceCalls[0] != stubbornChild {
+		t.Fatalf("expected SIGKILL only for survivor %d, got %v", stubbornChild, forceCalls)
 	}
 }

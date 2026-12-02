@@ -14,16 +14,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 	gonet "github.com/shirou/gopsutil/v4/net"
 	goprocess "github.com/shirou/gopsutil/v4/process"
 )
 
 type stubContainerEnricher struct {
-	mu      sync.Mutex
-	calls   int
-	ports   map[ContainerPortKey]ContainerInfo
-	err     error
-	onCall  func()
+	mu     sync.Mutex
+	calls  int
+	ports  map[ContainerPortKey]ContainerInfo
+	err    error
+	onCall func()
 }
 
 func (e *stubContainerEnricher) LookupPublishedPorts(_ context.Context) (map[ContainerPortKey]ContainerInfo, error) {
@@ -440,14 +441,16 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("reuses static cache on unchanged CreateTime and refreshes dynamic fields", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(2100)
-		const ppid = int32(500)
+		pid := testutil.SafePID(100)
+		ppid := testutil.SafePID(101)
+		child1 := testutil.SafePID(102)
+		child2 := testutil.SafePID(103)
 		ct := time.Now().Add(-30 * time.Second).UnixMilli()
 
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 3000}},
 		}
-		env.treePIDs = []int32{ppid, pid, 2101}
+		env.treePIDs = []int32{ppid, pid, child1}
 		env.procs[ppid] = &mockProcState{createTime: ct - 1000, name: "bash"}
 		env.procs[pid] = &mockProcState{
 			createTime: ct,
@@ -460,7 +463,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 			memoryRSS:  1024,
 			ppid:       ppid,
 		}
-		env.procs[2101] = &mockProcState{createTime: ct + 100, name: "worker", ppid: pid}
+		env.procs[child1] = &mockProcState{createTime: ct + 100, name: "worker", ppid: pid}
 
 		scanner := NewScanner()
 		scanner.ops = env.ops()
@@ -483,8 +486,8 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 		// Update dynamic fields and add a second child process while keeping CreateTime identical.
 		time.Sleep(15 * time.Millisecond)
 		env.mu.Lock()
-		env.treePIDs = []int32{ppid, pid, 2101, 2102}
-		env.procs[2102] = &mockProcState{createTime: ct + 200, name: "worker2", ppid: pid}
+		env.treePIDs = []int32{ppid, pid, child1, child2}
+		env.procs[child2] = &mockProcState{createTime: ct + 200, name: "worker2", ppid: pid}
 		env.procs[pid].cpuPercent = 14.25
 		env.procs[pid].memoryRSS = 4096
 		env.procs[pid].cwd = `D:\app2`
@@ -528,7 +531,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("PID reuse resets cache and recreates Process on CreateTime change", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3100)
+		pid := testutil.SafePID(104)
 		ct1 := time.Now().Add(-20 * time.Second).UnixMilli()
 		ct2 := time.Now().Add(-2 * time.Second).UnixMilli()
 
@@ -597,7 +600,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("CreateTime error on probe invalidates cache and recreates Process", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3200)
+		pid := testutil.SafePID(105)
 		ct1 := time.Now().Add(-10 * time.Second).UnixMilli()
 		ct2 := time.Now().Add(-1 * time.Second).UnixMilli()
 
@@ -634,7 +637,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("createTime == 0 does not cache static metadata", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3300)
+		pid := testutil.SafePID(106)
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 4000}},
 		}
@@ -670,7 +673,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("retains cached PID when non-listening connection remains active under IncludeAll=false", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3350)
+		pid := testutil.SafePID(107)
 		ct := time.Now().Add(-15 * time.Second).UnixMilli()
 		env.conns = []gonet.ConnectionStat{
 			{
@@ -710,7 +713,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("accessDenied == true does not cache static metadata", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3400)
+		pid := testutil.SafePID(108)
 		ct := time.Now().Add(-5 * time.Second).UnixMilli()
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 4001}},
@@ -770,7 +773,7 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 	t.Run("prunes exited PIDs from cache", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(3500)
+		pid := testutil.SafePID(109)
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 4002}},
 		}
@@ -804,16 +807,19 @@ func TestGopsutilScannerCacheAndPIDReuse(t *testing.T) {
 
 func TestGopsutilScannerLazyProcessTreeNames(t *testing.T) {
 	env := newMockScannerEnv()
-	const parentPID = int32(500)
-	const socketPID = int32(600)
+	parentPID := testutil.SafePID(120)
+	socketPID := testutil.SafePID(121)
+	worker1PID := testutil.SafePID(122)
+	worker2PID := testutil.SafePID(123)
 
 	env.procs[parentPID] = &mockProcState{createTime: 100, name: "systemd", ppid: 1}
 	env.procs[socketPID] = &mockProcState{createTime: 200, name: "node.exe", cmdline: "node app.js", ppid: parentPID}
-	env.procs[601] = &mockProcState{createTime: 201, name: "worker-1", ppid: socketPID}
-	env.procs[602] = &mockProcState{createTime: 202, name: "worker-2", ppid: socketPID}
+	env.procs[worker1PID] = &mockProcState{createTime: 201, name: "worker-1", ppid: socketPID}
+	env.procs[worker2PID] = &mockProcState{createTime: 202, name: "worker-2", ppid: socketPID}
 
-	env.treePIDs = []int32{parentPID, socketPID, 601, 602}
-	for bgPID := int32(1000); bgPID < 1200; bgPID++ {
+	env.treePIDs = []int32{parentPID, socketPID, worker1PID, worker2PID}
+	for i := int32(0); i < 200; i++ {
+		bgPID := testutil.SafePID(200 + i)
 		env.procs[bgPID] = &mockProcState{createTime: 50, name: "bg-service", ppid: 1}
 		env.treePIDs = append(env.treePIDs, bgPID)
 	}
@@ -841,7 +847,8 @@ func TestGopsutilScannerLazyProcessTreeNames(t *testing.T) {
 		}
 	}
 
-	for bgPID := int32(1000); bgPID < 1200; bgPID++ {
+	for i := int32(0); i < 200; i++ {
+		bgPID := testutil.SafePID(200 + i)
 		if env.nameCalls[bgPID] != 0 {
 			t.Fatalf("NameWithContext must not be called for background PID %d, got %d calls", bgPID, env.nameCalls[bgPID])
 		}
@@ -859,7 +866,7 @@ func TestGopsutilScannerEnricherWiring(t *testing.T) {
 
 	t.Run("enriches listening sockets via ContainerEnricher", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const dockerPID = int32(700)
+		dockerPID := testutil.SafePID(130)
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: dockerPID, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 5432}},
 		}
@@ -900,7 +907,7 @@ func TestGopsutilScannerEnricherWiring(t *testing.T) {
 
 	t.Run("skips LookupPublishedPorts when no listening sockets exist", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(701)
+		pid := testutil.SafePID(131)
 		env.conns = []gonet.ConnectionStat{
 			{
 				Type:   syscall.SOCK_STREAM,
@@ -936,7 +943,7 @@ func TestGopsutilScannerEnricherWiring(t *testing.T) {
 
 	t.Run("graceful degradation when LookupPublishedPorts returns error", func(t *testing.T) {
 		env := newMockScannerEnv()
-		const pid = int32(702)
+		pid := testutil.SafePID(132)
 		env.conns = []gonet.ConnectionStat{
 			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 5432}},
 		}
@@ -969,7 +976,7 @@ func TestGopsutilScannerEnricherWiring(t *testing.T) {
 
 func TestGopsutilScannerDoesNotHoldLockDuringSyscalls(t *testing.T) {
 	env := newMockScannerEnv()
-	const pid = int32(800)
+	pid := testutil.SafePID(133)
 	env.conns = []gonet.ConnectionStat{
 		{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 9090}},
 	}
@@ -1008,14 +1015,16 @@ func TestGopsutilScannerDoesNotHoldLockDuringSyscalls(t *testing.T) {
 func TestGopsutilScannerConcurrentScans(t *testing.T) {
 	t.Run("concurrent mocked scans with overlapping cache and PID reuse", func(t *testing.T) {
 		env := newMockScannerEnv()
+		pid1 := testutil.SafePID(140)
+		pid2 := testutil.SafePID(141)
 		baseCT := time.Now().Add(-10 * time.Second).UnixMilli()
 		env.conns = []gonet.ConnectionStat{
-			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: 901, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 3000}},
-			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: 902, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 5432}},
+			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid1, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 3000}},
+			{Type: syscall.SOCK_STREAM, Status: "LISTEN", Pid: pid2, Laddr: gonet.Addr{IP: "127.0.0.1", Port: 5432}},
 		}
-		env.treePIDs = []int32{901, 902}
-		env.procs[901] = &mockProcState{createTime: baseCT, name: "node.exe", cmdline: "node app.js", cpuPercent: 2.0, memoryRSS: 100}
-		env.procs[902] = &mockProcState{createTime: baseCT, name: "com.docker.backend.exe", cpuPercent: 5.0, memoryRSS: 200}
+		env.treePIDs = []int32{pid1, pid2}
+		env.procs[pid1] = &mockProcState{createTime: baseCT, name: "node.exe", cmdline: "node app.js", cpuPercent: 2.0, memoryRSS: 100}
+		env.procs[pid2] = &mockProcState{createTime: baseCT, name: "com.docker.backend.exe", cpuPercent: 5.0, memoryRSS: 200}
 
 		enricher := &stubContainerEnricher{
 			ports: map[ContainerPortKey]ContainerInfo{
@@ -1043,9 +1052,9 @@ func TestGopsutilScannerConcurrentScans(t *testing.T) {
 				for iter := 0; iter < 25; iter++ {
 					if id == 0 && iter == 10 {
 						env.mu.Lock()
-						env.procs[901].createTime = baseCT + 5000
-						env.procs[901].name = "bun.exe"
-						env.procs[901].cmdline = "bun run server.ts"
+						env.procs[pid1].createTime = baseCT + 5000
+						env.procs[pid1].name = "bun.exe"
+						env.procs[pid1].cmdline = "bun run server.ts"
 						env.mu.Unlock()
 					}
 					entries, err := scanner.Scan(context.Background(), ScanOptions{})
@@ -1067,8 +1076,8 @@ func TestGopsutilScannerConcurrentScans(t *testing.T) {
 		if errCount.Load() != 0 {
 			t.Fatalf("concurrent Scans encountered %d errors/unexpected entry counts", errCount.Load())
 		}
-		if scanner.procs[901] == nil || scanner.procs[901].proc == nil {
-			t.Fatalf("expected pid 901 cache entry to be intact after concurrent scans: %+v", scanner.procs[901])
+		if scanner.procs[pid1] == nil || scanner.procs[pid1].proc == nil {
+			t.Fatalf("expected pid %d cache entry to be intact after concurrent scans: %+v", pid1, scanner.procs[pid1])
 		}
 	})
 

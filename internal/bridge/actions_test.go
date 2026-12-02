@@ -15,6 +15,7 @@ import (
 	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
 	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/testutil"
 )
 
 func TestNew_DefaultsOpenHooks(t *testing.T) {
@@ -42,7 +43,7 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 				Family:         "IPv4",
 				LocalAddr:      "0.0.0.0",
 				Status:         "LISTEN",
-				PID:            4001,
+				PID:            testutil.SafePID(101),
 				ProcessName:    "com.docker.backend.exe",
 				ContainerID:    "a1b2c3d4e5f6",
 				ContainerName:  "web-api",
@@ -60,7 +61,7 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "127.0.0.1",
 				Status:      "LISTEN",
-				PID:         4002,
+				PID:         testutil.SafePID(102),
 				ProcessName: "node.exe",
 				Cmdline:     "node server.js --https",
 			},
@@ -74,7 +75,7 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "0.0.0.0",
 				Status:      "NONE",
-				PID:         4003,
+				PID:         testutil.SafePID(103),
 				ProcessName: "mdns.exe",
 			},
 			wantURL: "",
@@ -88,7 +89,7 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 				LocalAddr:   "192.168.1.50",
 				RemoteAddr:  "93.184.216.34:443",
 				Status:      "ESTABLISHED",
-				PID:         4004,
+				PID:         testutil.SafePID(104),
 				ProcessName: "curl.exe",
 			},
 			wantURL: "",
@@ -101,7 +102,7 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "127.0.0.1",
 				Status:      "LISTEN",
-				PID:         4005,
+				PID:         testutil.SafePID(105),
 				ProcessName: "weird.exe",
 			},
 			wantURL: "",
@@ -149,6 +150,10 @@ func TestToPortItem_ContainerMetadataAndLocalURL(t *testing.T) {
 }
 
 func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
+	tcpPID := testutil.SafePID(111)
+	udpPID := testutil.SafePID(112)
+	estPID := testutil.SafePID(113)
+
 	entries := []ports.PortEntry{
 		{
 			Port:           3000,
@@ -156,7 +161,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 			Family:         "IPv4",
 			LocalAddr:      "127.0.0.1",
 			Status:         "LISTEN",
-			PID:            1001,
+			PID:            tcpPID,
 			ProcessName:    "docker-proxy",
 			Category:       ports.CategoryContainer,
 			ContainerID:    "deadbeef1234",
@@ -170,7 +175,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 			Family:      "IPv4",
 			LocalAddr:   "0.0.0.0",
 			Status:      "NONE",
-			PID:         1002,
+			PID:         udpPID,
 			ProcessName: "dev-dns.exe",
 			Category:    ports.CategoryOther,
 		},
@@ -181,7 +186,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 			LocalAddr:   "192.168.1.20",
 			RemoteAddr:  "1.1.1.1:443",
 			Status:      "ESTABLISHED",
-			PID:         1003,
+			PID:         estPID,
 			ProcessName: "curl.exe",
 			Category:    ports.CategoryOther,
 		},
@@ -200,7 +205,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 	var foundTCP, foundUDP bool
 	for _, item := range devResp.Items {
 		switch item.PID {
-		case 1001:
+		case tcpPID:
 			foundTCP = true
 			if item.ContainerID != "deadbeef1234" ||
 				item.ContainerName != "frontend" ||
@@ -211,7 +216,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 			if item.LocalURL != "http://localhost:3000" {
 				t.Fatalf("expected LocalURL http://localhost:3000, got %q", item.LocalURL)
 			}
-		case 1002:
+		case udpPID:
 			foundUDP = true
 			if item.LocalURL != "" {
 				t.Fatalf("expected empty LocalURL for UDP socket, got %q", item.LocalURL)
@@ -228,7 +233,7 @@ func TestListPorts_EnrichesContainerFieldsAndLocalURL(t *testing.T) {
 	}
 	var foundEst bool
 	for _, item := range advResp.Items {
-		if item.PID == 1003 {
+		if item.PID == estPID {
 			foundEst = true
 			if item.LocalURL != "" {
 				t.Fatalf("expected empty LocalURL for ESTABLISHED TCP socket, got %q", item.LocalURL)
@@ -247,7 +252,7 @@ func TestToPortItem_MasksSecretsAndSanitizesDisplayFields(t *testing.T) {
 		Family:         "IPv4",
 		LocalAddr:      "127.0.0.1",
 		Status:         "LISTEN",
-		PID:            4100,
+		PID:            testutil.SafePID(121),
 		ParentName:     "bash\x1b[31m\r\n",
 		ProcessName:    "node\x1b[2J\x1b[31m.exe\x07",
 		Cmdline:        "node server.js --https --token=supersecret123 --database-url postgres://admin:dbpass99@127.0.0.1:5432/app \x1b[32m--port=3443\x1b[0m",
@@ -311,7 +316,7 @@ func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
 			Family:      "IPv4",
 			LocalAddr:   "127.0.0.1",
 			Status:      "LISTEN",
-			PID:         1001,
+			PID:         testutil.SafePID(131),
 			ProcessName: "node.exe",
 		},
 	}
@@ -416,6 +421,9 @@ func TestOpenURL_ValidationSuccessAndHookError(t *testing.T) {
 }
 
 func TestOpenURL_AllowlistEnforcement(t *testing.T) {
+	multiPortPID := testutil.SafePID(141)
+	sysWebPID := testutil.SafePID(142)
+
 	var opened []string
 	scanner := &mockScanner{
 		entries: []ports.PortEntry{
@@ -425,7 +433,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "127.0.0.1",
 				Status:      "LISTEN",
-				PID:         5001,
+				PID:         multiPortPID,
 				ProcessName: "node.exe",
 			},
 			{
@@ -434,7 +442,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "127.0.0.1",
 				Status:      "LISTEN",
-				PID:         5001, // same PID listening on two ports
+				PID:         multiPortPID, // same PID listening on two ports
 				ProcessName: "node.exe",
 				Cmdline:     "node server.js --https",
 			},
@@ -444,7 +452,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 				Family:      "IPv4",
 				LocalAddr:   "0.0.0.0",
 				Status:      "LISTEN",
-				PID:         5002,
+				PID:         sysWebPID,
 				ProcessName: "sys-web.exe",
 				IsSystem:    true,
 			},
@@ -476,7 +484,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 		t.Fatalf("expected allowlist rejection before scan, got %+v", preResp)
 	}
 
-	// Scan dev tab: must populate allowedURLs for BOTH ports of PID 5001 AND system listening port 8080.
+	// Scan dev tab: must populate allowedURLs for BOTH ports of multiPortPID AND system listening port 8080.
 	if _, err := b.ListPorts("dev"); err != nil {
 		t.Fatalf("ListPorts failed: %v", err)
 	}
@@ -581,7 +589,7 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 					Port:        3000,
 					Protocol:    ports.ProtoTCP,
 					Status:      "LISTEN",
-					PID:         1001,
+					PID:         testutil.SafePID(151),
 					ProcessName: "node.exe",
 					Cwd:         tmp,
 				},
@@ -617,7 +625,7 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 					Port:        3000,
 					Protocol:    ports.ProtoTCP,
 					Status:      "LISTEN",
-					PID:         1001,
+					PID:         testutil.SafePID(152),
 					ProcessName: "node.exe",
 					Cwd:         tmp,
 				},
@@ -654,7 +662,7 @@ func TestOpenFolder_AllowlistEnforcement(t *testing.T) {
 				Port:        3000,
 				Protocol:    ports.ProtoTCP,
 				Status:      "LISTEN",
-				PID:         6001,
+				PID:         testutil.SafePID(161),
 				ProcessName: "node.exe",
 				Cwd:         dirA + string(os.PathSeparator) + ".",
 			},
@@ -662,7 +670,7 @@ func TestOpenFolder_AllowlistEnforcement(t *testing.T) {
 				Port:        443,
 				Protocol:    ports.ProtoTCP,
 				Status:      "ESTABLISHED",
-				PID:         6002,
+				PID:         testutil.SafePID(162),
 				ProcessName: "worker.exe",
 				Cwd:         dirB,
 			},
