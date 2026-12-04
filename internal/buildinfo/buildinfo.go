@@ -7,7 +7,7 @@ package buildinfo
 import "fmt"
 
 // Version is overridden at release build time via -ldflags -X.
-var Version = "0.3.0"
+var Version = "0.1.0"
 
 const (
 	AppName        = "PortKill"
