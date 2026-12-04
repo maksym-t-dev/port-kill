@@ -234,17 +234,21 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 	}
 	winPID := testutil.SafePID(3)
 	for _, proc := range winProcs {
-		if sys, reason := assessSafetyForOS("windows", winPID, proc, false); !sys || reason == "" || reason == "PortKill (self)" {
+		if sys, reason := assessSafetyForOS("windows", winPID, proc, "", false); !sys || reason == "" || reason == "PortKill (self)" {
 			t.Errorf("expected Windows core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
 		}
 	}
-	if sys, _ := assessSafetyForOS("windows", 4, "anything", false); !sys {
+	if sys, _ := assessSafetyForOS("windows", 4, "anything", "", false); !sys {
 		t.Error("expected Windows PID 4 to be protected")
 	}
 
 	unixProcs := []string{
 		"WindowServer",
 		"loginwindow",
+		"ControlCenter",
+		"identityservicesd",
+		"rapportd",
+		"sharingd",
 		"dbus-daemon",
 		"mDNSResponder",
 		"systemd-journald",
@@ -259,11 +263,31 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 	}
 	unixPID := testutil.SafePID(4)
 	for _, proc := range unixProcs {
-		if sys, reason := assessSafetyForOS("darwin", unixPID, proc, false); !sys || reason == "" || reason == "PortKill (self)" {
+		if sys, reason := assessSafetyForOS("darwin", unixPID, proc, "", false); !sys || reason == "" || reason == "PortKill (self)" {
 			t.Errorf("expected Unix/macOS core process %q to be protected, got sys=%v reason=%q", proc, sys, reason)
 		}
 	}
-	if sys, _ := assessSafetyForOS("linux", 1, "anything", false); !sys {
+	for _, sysExe := range []string{
+		"/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+		"/System/Library/PrivateFrameworks/ReplicatorCore.framework/Support/replicatord",
+		"/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+		"/usr/libexec/rapportd",
+		"/usr/sbin/mDNSResponder",
+	} {
+		if sys, reason := assessSafetyForOS("darwin", unixPID, "custom-apple-helper", sysExe, false); !sys || reason == "" {
+			t.Errorf("expected macOS system path %q to be protected, got sys=%v reason=%q", sysExe, sys, reason)
+		}
+	}
+	for _, userExe := range []string{
+		"/opt/homebrew/bin/node",
+		"/usr/bin/python3",
+		"/Applications/Docker.app/Contents/MacOS/Docker",
+	} {
+		if sys, reason := assessSafetyForOS("darwin", unixPID, "node", userExe, false); sys {
+			t.Errorf("expected user executable %q not to be protected, got reason=%q", userExe, reason)
+		}
+	}
+	if sys, _ := assessSafetyForOS("linux", 1, "anything", "", false); !sys {
 		t.Error("expected Unix PID 1 to be protected")
 	}
 	if !IsContainerHostName(`C:\Program Files\Docker\Docker\resources\com.docker.backend.exe`) {

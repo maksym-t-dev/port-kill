@@ -134,6 +134,9 @@ type HostHooks struct {
 	ApplyHotkey       func(hotkey string) error
 	OpenTUI           func() error
 	HideWindow        func()
+	SetPinned         func(pinned bool)
+	SetCollapsed      func(collapsed bool)
+	StartDrag         func()
 	OnDevCountChanged func(devCount int)
 	SaveConfigFunc    func(cfg config.Config) error
 	OpenURL           func(rawURL string) error
@@ -156,6 +159,7 @@ type Bridge struct {
 
 type processInfo struct {
 	name         string
+	exe          string
 	createTime   int64
 	accessDenied bool
 	notFound     bool
@@ -288,15 +292,17 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 	}
 
 	var procName string
+	var procExe string
 	var accessDenied bool
 	var cachedSystem bool
 	if hasCached {
 		procName = cached.ProcessName
+		procExe = cached.Exe
 		accessDenied = cached.AccessDenied
 		cachedSystem = cached.IsSystem
 	}
 
-	assessedSystem, _ := ports.AssessSafety(pid, procName, accessDenied)
+	assessedSystem, _ := ports.AssessSafetyWithExe(pid, procName, procExe, accessDenied)
 	if cachedSystem || assessedSystem {
 		return KillResponse{
 			Success: false,
@@ -319,7 +325,7 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 	if err != nil {
 		info.accessDenied = true
 	}
-	if liveSys, _ := ports.AssessSafety(pid, info.name, info.accessDenied); liveSys {
+	if liveSys, _ := ports.AssessSafetyWithExe(pid, info.name, info.exe, info.accessDenied); liveSys {
 		return KillResponse{
 			Success: false,
 			PID:     pid,
@@ -510,6 +516,29 @@ func (b *Bridge) HideWindow() {
 	}
 }
 
+// SetPinned pins or unpins the desktop popover window on top of all windows.
+func (b *Bridge) SetPinned(pinned bool) bool {
+	if b.hooks.SetPinned != nil {
+		b.hooks.SetPinned(pinned)
+	}
+	return pinned
+}
+
+// SetCollapsed collapses or expands the desktop popover window to its compact header bar.
+func (b *Bridge) SetCollapsed(collapsed bool) bool {
+	if b.hooks.SetCollapsed != nil {
+		b.hooks.SetCollapsed(collapsed)
+	}
+	return collapsed
+}
+
+// StartDrag begins an interactive native window drag on platforms that support it.
+func (b *Bridge) StartDrag() {
+	if b.hooks.StartDrag != nil {
+		b.hooks.StartDrag()
+	}
+}
+
 // GetAppInfo returns application metadata (version, license, copyright, source URL) for the About view.
 func (b *Bridge) GetAppInfo() AppInfoDTO {
 	return AppInfoDTO{
@@ -635,6 +664,10 @@ func defaultInspectProcess(ctx context.Context, pid int32) (processInfo, error) 
 		}
 	}
 
+	if exe, exeErr := p.ExeWithContext(ctx); exeErr == nil {
+		info.exe = exe
+	}
+
 	return info, nil
 }
 
@@ -688,8 +721,16 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 	// Compute localURL from raw e.Cmdline before secret masking so HTTPS flags are preserved.
 	localURL := localURLForEntry(e)
 
+	key := e.Key()
+	if e.Status != "" && e.Status != "LISTEN" && e.Status != "NONE" {
+		key += ":" + e.Status
+	}
+	if e.RemoteAddr != "" {
+		key += ":" + e.RemoteAddr
+	}
+
 	return PortItem{
-		Key:             e.Key(),
+		Key:             key,
 		Port:            e.Port,
 		Protocol:        string(e.Protocol),
 		Family:          e.Family,

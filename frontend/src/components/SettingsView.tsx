@@ -49,6 +49,13 @@ const INTERVAL_OPTIONS = [1000, 1500, 3000, 5000];
 
 const isPresetDisabled = isHotkeyDisabled;
 
+const isMacOS =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+const OS_NAME = isMacOS ? "macOS" : "Windows";
+const TRAY_LOCATION = isMacOS ? "menu bar" : "system tray";
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   appInfo,
@@ -92,7 +99,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </span>
         </div>
         <p className="pk-setting-desc">
-          Toggle the PortKill flyout from anywhere on Windows.
+          Toggle the PortKill flyout from anywhere on {OS_NAME}.
         </p>
 
         <div className="pk-preset-row">
@@ -181,16 +188,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <section className="pk-setting-group">
         <div className="pk-toggle-row">
           <div className="pk-toggle-text">
-            <span className="pk-toggle-label">Autostart with Windows</span>
+            <span className="pk-toggle-label">Autostart with {OS_NAME}</span>
             <span className="pk-toggle-sub">
-              Launch PortKill in the system tray at sign-in
+              Launch PortKill in the {TRAY_LOCATION} at sign-in
             </span>
           </div>
           <button
             type="button"
             role="switch"
             aria-checked={draft.autostart}
-            aria-label="Autostart with Windows"
+            aria-label={`Autostart with ${OS_NAME}`}
             className={`pk-switch ${draft.autostart ? "is-on" : ""}`}
             onClick={() =>
               setDraft((prev) => ({ ...prev, autostart: !prev.autostart }))

@@ -192,6 +192,7 @@ type Popover struct {
 
 	mu                    sync.Mutex
 	visible               bool
+	pinned                bool
 	lastShownAt           time.Time
 	lastDeactivatedHideAt time.Time
 	hotkeySpec            HotkeySpec
@@ -303,6 +304,8 @@ func bindBridge(w webview2.WebView, b *bridge.Bridge) error {
 		{"pkGetAppInfo", b.GetAppInfo},
 		{"pkOpenTUI", b.OpenTUI},
 		{"pkHideWindow", b.HideWindow},
+		{"pkSetPinned", b.SetPinned},
+		{"pkSetCollapsed", b.SetCollapsed},
 		{"pkOpenURL", b.OpenURL},
 		{"pkOpenFolder", b.OpenFolder},
 	}
@@ -510,10 +513,52 @@ func (p *Popover) toggleOnUIThread() {
 	}
 }
 
+// SetPinned pins or unpins the popover window on top of all windows.
+func (p *Popover) SetPinned(pinned bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.pinned = pinned
+	p.mu.Unlock()
+}
+
+// SetCollapsed resizes the popover window to a compact header bar or full height.
+func (p *Popover) SetCollapsed(collapsed bool) {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.runOnUI(func() {
+		if p.hwnd == 0 {
+			return
+		}
+		work, hMon := getWorkAreaForCursor()
+		dpi := getDpiForMonitorOrWindow(hMon, p.hwnd)
+		x, y, width, height := computePopoverBounds(work, dpi)
+		if collapsed {
+			if dpi == 0 {
+				dpi = 96
+			}
+			height = int32(48 * int(dpi) / 96)
+			margin := int32(popoverMarginPx * int(dpi) / 96)
+			y = work.Bottom - height - margin
+		}
+		_, _, _ = procSetWindowPos.Call(
+			uintptr(p.hwnd),
+			hwndTopmost,
+			uintptr(x),
+			uintptr(y),
+			uintptr(width),
+			uintptr(height),
+			swpNoActivate|swpFrameChanged,
+		)
+	})
+}
+
 func (p *Popover) shouldHideOnDeactivate() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.visible {
+	if !p.visible || p.pinned {
 		return false
 	}
 	return time.Since(p.lastShownAt) >= deactivateGuardMs

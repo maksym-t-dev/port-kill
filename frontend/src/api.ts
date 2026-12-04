@@ -374,6 +374,26 @@ export async function hideWindow(): Promise<void> {
   }
 }
 
+export async function setPinned(pinned: boolean): Promise<boolean> {
+  if (window.pkSetPinned) {
+    return window.pkSetPinned(pinned);
+  }
+  return pinned;
+}
+
+export async function setCollapsed(collapsed: boolean): Promise<boolean> {
+  if (window.pkSetCollapsed) {
+    return window.pkSetCollapsed(collapsed);
+  }
+  return collapsed;
+}
+
+export async function startDrag(): Promise<void> {
+  if (window.pkStartDrag) {
+    return window.pkStartDrag();
+  }
+}
+
 export async function openURL(url: string): Promise<ActionResponse> {
   if (window.pkOpenURL) {
     return window.pkOpenURL(url);

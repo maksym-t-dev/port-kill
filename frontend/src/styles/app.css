@@ -90,6 +90,11 @@ select:focus-visible {
   flex-shrink: 0;
 }
 
+.pk-shell.is-collapsed .pk-header {
+  height: 100%;
+  border-bottom: none;
+}
+
 .pk-brand {
   display: flex;
   align-items: center;
@@ -194,6 +199,12 @@ select:focus-visible {
   background: var(--surface-alt);
   color: var(--text);
   border-color: var(--border-subtle);
+}
+
+.pk-icon-btn.is-pinned {
+  background: var(--accent-soft, rgba(122, 162, 247, 0.16));
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .pk-icon-btn.is-spinning svg {

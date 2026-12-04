@@ -405,6 +405,14 @@ export const PortRow: React.FC<PortRowProps> = ({
               <span className="pk-proto mono">{item.protocol}</span>
             )}
 
+            {item.status &&
+              item.status !== "LISTEN" &&
+              item.status !== "NONE" && (
+                <span className="pk-proto mono" title={`Socket state: ${item.status}`}>
+                  {item.status}
+                </span>
+              )}
+
             {item.tag && (
               <span
                 className={`pk-tag pk-tag-${item.category || "other"}`}
