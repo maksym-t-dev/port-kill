@@ -52,7 +52,8 @@
 
 Download ready-to-run archives from [**GitHub Releases**](https://github.com/maksym-t-dev/port-kill/releases) (built automatically via GoReleaser; see [CHANGELOG.md](CHANGELOG.md) for release notes):
 - **Windows (`portkill_*_windows_*.zip`)** — includes both `portkill.exe` and `portkill-tray.exe` with the embedded Popover UI bundle pre-built.
-- **macOS (`portkill_*_darwin_*.tar.gz`)** — includes both `portkill` and `portkill-tray` (Menu Bar + Popover UI with the embedded bundle pre-built).
+- **macOS App Bundle (`PortKill_*_darwin_*.zip`)** — ready-to-launch `PortKill.app` (Menu Bar + Popover UI + bundled `portkill` CLI/TUI); drag to `/Applications`. *(First launch of an unsigned download: run `xattr -dr com.apple.quarantine /Applications/PortKill.app` or allow via **System Settings → Privacy & Security → Open Anyway**.)*
+- **macOS CLI/Tray Archive (`portkill_*_darwin_*.tar.gz`)** — standalone `portkill` and `portkill-tray` binaries.
 - **Linux (`portkill_*_linux_*.tar.gz`)** — includes the `portkill` CLI/TUI binary.
 
 ---

@@ -121,16 +121,22 @@ func GenerateICO() []byte {
 // GeneratePNG returns a 44x44 RGBA PNG byte slice depicting the same Tokyo Night
 // rounded badge with a crisp cyan-blue bolt motif, sized for @2x macOS menu bar rendering.
 func GeneratePNG() []byte {
-	const (
-		pngSize    = 44
-		subSamples = 4
-		invSamples = 1.0 / float64(subSamples*subSamples)
-		scale      = float64(icoSize) / float64(pngSize)
-	)
+	return GeneratePNGSize(44)
+}
 
-	img := image.NewNRGBA(image.Rect(0, 0, pngSize, pngSize))
-	for y := 0; y < pngSize; y++ {
-		for x := 0; x < pngSize; x++ {
+// GeneratePNGSize returns a size x size RGBA PNG byte slice depicting the Tokyo Night
+// rounded badge with a crisp cyan-blue bolt motif.
+func GeneratePNGSize(size int) []byte {
+	if size <= 0 {
+		size = 44
+	}
+	const subSamples = 4
+	const invSamples = 1.0 / float64(subSamples*subSamples)
+	scale := float64(icoSize) / float64(size)
+
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
 			var sumR, sumG, sumB, sumA float64
 			for sy := 0; sy < subSamples; sy++ {
 				for sx := 0; sx < subSamples; sx++ {

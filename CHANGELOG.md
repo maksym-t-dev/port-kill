@@ -5,6 +5,11 @@ All notable changes to PortKill are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-04
+
+### Added
+- Packaged macOS `PortKill.app` bundles (`PortKill_<version>_darwin_arm64.zip` and `PortKill_<version>_darwin_amd64.zip`) in GitHub Releases, featuring `LSUIElement` menu bar launch without a Terminal window, bundled `portkill` CLI/TUI for `TUI ↗`, and a high-resolution `AppIcon.icns` generated via `scripts/appicon` and `tray.GeneratePNGSize`.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
