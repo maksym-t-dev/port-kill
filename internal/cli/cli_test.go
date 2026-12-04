@@ -151,8 +151,8 @@ func TestCLISystemProcessPromptsAndCancels(t *testing.T) {
 }
 
 func TestCLIVersion(t *testing.T) {
-	if buildinfo.Version != "0.1.1" {
-		t.Fatalf("expected Version 0.1.1, got %q", buildinfo.Version)
+	if buildinfo.Version != "0.1.2" {
+		t.Fatalf("expected Version 0.1.2, got %q", buildinfo.Version)
 	}
 	for _, arg := range []string{"version", "-v", "--version"} {
 		out := &bytes.Buffer{}
@@ -169,7 +169,7 @@ func TestCLIVersion(t *testing.T) {
 		}
 		got := strings.TrimSpace(out.String())
 		lines := strings.Split(got, "\n")
-		if len(lines) == 0 || lines[0] != "portkill v0.1.1" {
+		if len(lines) == 0 || lines[0] != "portkill v0.1.2" {
 			t.Fatalf("arg %q: unexpected first line in %q", arg, out.String())
 		}
 		for _, want := range []string{buildinfo.Copyright, buildinfo.License, buildinfo.SourceURL} {
