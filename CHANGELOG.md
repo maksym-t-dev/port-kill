@@ -5,6 +5,16 @@ All notable changes to PortKill are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-04
+
+### Added
+- Native macOS Menu Bar UI (`cmd/portkill-tray/main_darwin.go` and `internal/desktop/*_darwin.*`) with Cocoa popover, hotkey, autostart, and single-instance support.
+- Popover pin, collapse, and header drag-to-reposition controls across the frontend UI and desktop tray hosts (`StartDrag`, `SetCollapsed`, `SetPinned`).
+- Security policy and SignPath Foundation code-signing documentation (`SECURITY.md` and `README.md` Security & Contact section).
+
+### Changed
+- Widened the desktop popover from `440px` to `520px` (`520x580` expanded, `50px` collapsed height) and preserved user-dragged top-left window positioning across collapse/expand transitions on Windows.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
