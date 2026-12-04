@@ -302,3 +302,12 @@ PortKill (CLI, TUI, Windows System Tray, and embedded frontend) is licensed unde
 Additional attribution and origin terms under GPL-3.0 Section 7, along with the narrow permission for bundling the BSD-3-Clause Microsoft WebView2 SDK loader (`WebView2Loader.dll`) in Windows tray binaries, are documented in [NOTICE](NOTICE). Official binary release archives bundle `THIRD_PARTY_LICENSES.txt`, which covers third-party Go modules, the Go Standard Library, the Microsoft WebView2 SDK, and frontend runtime packages. Compiled binaries and UI overlays display `No warranty. Redistributable under GPL-3.0-only.`
 
 Contributions are accepted under the same license policy — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Security & Contact
+
+- **Security vulnerabilities, direct contact & Code Signing Policy:** See [SECURITY.md](SECURITY.md) (includes maintainer contact email and vulnerability reporting instructions).
+- **Bugs & feature requests:** Open a [GitHub Issue](https://github.com/maksym-t-dev/port-kill/issues).
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
