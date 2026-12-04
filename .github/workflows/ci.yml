@@ -81,6 +81,37 @@ jobs:
       - name: Run full Windows tests with embedded bundle
         run: go test -count=1 ./...
 
+  macos-tray-bundle:
+    name: macOS Full Menu Bar Build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Build frontend bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Build CLI and macOS Menu Bar binaries (arm64 & amd64)
+        run: |
+          set -euo pipefail
+          go build -o portkill ./cmd/portkill
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o portkill-tray-arm64 ./cmd/portkill-tray
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CC="clang -arch x86_64" CXX="clang++ -arch x86_64" go build -o portkill-tray-amd64 ./cmd/portkill-tray
+          file portkill-tray-arm64 portkill-tray-amd64
+      - name: Run full macOS tests with embedded bundle
+        run: go test -race -count=1 ./...
+
   license-check:
     name: License & Compliance Check
     runs-on: ubuntu-latest

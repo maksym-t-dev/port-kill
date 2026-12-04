@@ -5,6 +5,15 @@ All notable changes to PortKill are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-04
+
+### Added
+- Prebuilt macOS Menu Bar + Popover UI (`portkill-tray` for `darwin/amd64` and `darwin/arm64`) packaged alongside `portkill` in `portkill_*_darwin_*.tar.gz` release archives via native `macos-latest` CGO builds in `.github/workflows/release.yml`.
+- Added `macos-tray-bundle` CI verification job in `.github/workflows/ci.yml` to build and test `portkill-tray` for both Apple Silicon (`arm64`) and Intel (`amd64`) with the embedded frontend bundle.
+
+### Changed
+- Updated `README.md` platform support and release artifact documentation to reflect prebuilt macOS Menu Bar + Popover UI availability.
+
 ## [0.1.2] - 2026-12-04
 
 ### Changed

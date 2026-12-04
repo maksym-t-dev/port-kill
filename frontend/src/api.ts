@@ -15,7 +15,7 @@ import type {
 
 export const DEFAULT_APP_INFO: AppInfoDTO = {
   name: "PortKill",
-  version: "0.1.2",
+  version: "0.2.0",
   license: "GPL-3.0-only",
   copyright: "Copyright (C) 2026 Maksym (maksym-t-dev)",
   source_url: "https://github.com/maksym-t-dev/port-kill",

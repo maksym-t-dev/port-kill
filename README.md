@@ -16,7 +16,7 @@
 |---|---|:---:|:---:|:---:|
 | **Quick CLI** (`portkill 3000`, `ls`) | `portkill` | Yes | Yes | Yes |
 | **Interactive TUI** (`portkill`) | `portkill` | Yes | Yes | Yes |
-| **System Tray + Popover UI** | `portkill-tray.exe` | Yes | — | — |
+| **Tray / Menu Bar + Popover UI** | `portkill-tray` | Yes | Yes | — |
 
 ---
 
@@ -32,7 +32,7 @@
   - **TUI:** core OS/system processes (`🔒`), shared Docker host daemons (`com.docker.backend`, `wslrelay`, etc.), and multi-select batch kills ask for confirmation (`confirm_on_system`, `confirm_on_batch`); single dev servers terminate immediately.
   - **CLI:** system processes and shared Docker host daemons prompt for confirmation unless `-y` is passed; regular dev ports terminate immediately (including multi-port commands like `portkill 3000 8080`).
   - **Windows Popover UI:** core OS/system processes are strictly **read-only** (`🔒 Protected OS`) and blocked on the Go backend (including PID reuse checks via `CreateTime`); sensitive dev workloads (databases, containers, shared Docker host daemons, IDEs) use 2-step click-to-arm confirmation (`Kill` → `Confirm?`).
-- **Windows System Tray + Popover (`portkill-tray.exe`)** — runs quietly in the tray with zero local HTTP server (embedded WebView2 + native Go RPC bridge). Open via tray click, re-launching `portkill-tray.exe`, or global hotkey `Ctrl+Alt+Shift+P` (customizable or disableable in Settings).
+- **Desktop Tray / Menu Bar + Popover (`portkill-tray` / `portkill-tray.exe`)** — runs quietly in the Windows System Tray (embedded WebView2) or macOS Menu Bar (embedded WKWebView) with zero local HTTP server and a native Go RPC bridge. Open via tray/menu bar click, re-launching `portkill-tray`, or global hotkey `Ctrl+Alt+Shift+P` (customizable or disableable in Settings).
 
 ---
 
@@ -52,7 +52,8 @@
 
 Download ready-to-run archives from [**GitHub Releases**](https://github.com/maksym-t-dev/port-kill/releases) (built automatically via GoReleaser; see [CHANGELOG.md](CHANGELOG.md) for release notes):
 - **Windows (`portkill_*_windows_*.zip`)** — includes both `portkill.exe` and `portkill-tray.exe` with the embedded Popover UI bundle pre-built.
-- **macOS / Linux (`portkill_*_*.tar.gz`)** — includes the `portkill` CLI/TUI binary.
+- **macOS (`portkill_*_darwin_*.tar.gz`)** — includes both `portkill` and `portkill-tray` (Menu Bar + Popover UI with the embedded bundle pre-built).
+- **Linux (`portkill_*_linux_*.tar.gz`)** — includes the `portkill` CLI/TUI binary.
 
 ---
 
@@ -76,7 +77,7 @@ go install github.com/maksym-t-dev/port-kill/cmd/portkill@latest
 >   ```
 >   *(Restart your terminal after updating `PATH`.)*
 >
-> **Windows Tray note:** Do **not** install `cmd/portkill-tray` via `go install` — the compiled frontend bundle (`frontend/dist/index.html`) is not committed to Git, so install `portkill-tray.exe` from GitHub Releases or build it from source (see below).
+> **Tray / Menu Bar note:** Do **not** install `cmd/portkill-tray` via `go install` — the compiled frontend bundle (`frontend/dist/index.html`) is not committed to Git, so install `portkill-tray` / `portkill-tray.exe` from GitHub Releases or build it from source (see below).
 
 ---
 
@@ -96,6 +97,19 @@ To install system-wide (optional):
 ```bash
 sudo mv portkill /usr/local/bin/portkill
 ```
+
+#### macOS (Menu Bar + Popover UI)
+
+Requires Xcode Command Line Tools (`clang`) and Node.js 22+:
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+CGO_ENABLED=1 go build -o portkill-tray ./cmd/portkill-tray
+./portkill-tray
+```
+
+*(Keep `portkill` in the same folder as `portkill-tray` or in your `PATH` so the **TUI ↗** button can launch it.)*
 
 #### Windows (CLI + TUI + System Tray Popover)
 
