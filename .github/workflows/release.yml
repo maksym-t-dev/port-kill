@@ -141,6 +141,8 @@ jobs:
           </plist>
           EOF
 
+            codesign --force --deep --sign - "${app_dir}"
+            codesign --verify --deep --strict "${app_dir}"
             ditto -c -k --sequesterRsrc --keepParent "${app_dir}" "build/darwin-app/PortKill_${VERSION}_darwin_${arch}.zip"
           done
           ls -lh build/darwin-app/*.zip
