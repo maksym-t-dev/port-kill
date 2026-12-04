@@ -22,8 +22,8 @@ body,
   user-select: none;
 }
 
-/* Standalone browser preview centering when viewport > 460px */
-@media (min-width: 461px) {
+/* Standalone browser preview centering when viewport > 540px */
+@media (min-width: 541px) {
   body {
     background: radial-gradient(circle at top, #0f1117 0%, #090a0e 100%);
     display: flex;
@@ -32,12 +32,16 @@ body,
   }
 
   #root {
-    width: 440px;
+    width: 520px;
     height: 580px;
     border-radius: 12px;
     border: 1px solid var(--border);
     box-shadow: 0 22px 60px rgba(0, 0, 0, 0.6);
     background-color: var(--bg);
+  }
+
+  #root:has(.pk-shell.is-collapsed) {
+    height: auto;
   }
 }
 
@@ -78,12 +82,16 @@ select:focus-visible {
   overflow: hidden;
 }
 
+.pk-shell.is-collapsed {
+  height: 100%;
+}
+
 /* Header */
 .pk-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   padding: 9px 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--border-subtle);
@@ -92,14 +100,16 @@ select:focus-visible {
 
 .pk-shell.is-collapsed .pk-header {
   height: 100%;
+  min-height: 0;
+  padding: 0 12px;
   border-bottom: none;
 }
 
 .pk-brand {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .pk-logo {
@@ -120,12 +130,15 @@ select:focus-visible {
   font-size: 13px;
   letter-spacing: -0.01em;
   color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pk-header-right {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .pk-tabs {
@@ -142,7 +155,7 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px;
+  padding: 4px 7px;
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 600;
@@ -183,12 +196,14 @@ select:focus-visible {
 }
 
 .pk-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
@@ -256,6 +271,11 @@ select:focus-visible {
   color: var(--text);
 }
 
+input.pk-search-input:focus,
+input.pk-search-input:focus-visible {
+  outline: none;
+}
+
 .pk-search-input::placeholder {
   color: var(--subtle);
 }
@@ -292,11 +312,12 @@ select:focus-visible {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 4px 12px 10px;
+  scrollbar-gutter: stable;
+  padding: 4px 8px 10px 12px;
 }
 
 .pk-main::-webkit-scrollbar {
-  width: 6px;
+  width: 4px;
 }
 
 .pk-main::-webkit-scrollbar-track {

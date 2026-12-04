@@ -85,6 +85,11 @@ func main() {
 				popover.SetCollapsed(collapsed)
 			}
 		},
+		StartDrag: func() {
+			if popover != nil {
+				popover.StartDrag()
+			}
+		},
 		OnDevCountChanged: func(devCount int) {
 			if tr != nil {
 				tr.UpdateDevCount(devCount)

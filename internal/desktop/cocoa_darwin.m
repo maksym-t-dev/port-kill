@@ -12,9 +12,9 @@
 #include <string.h>
 #include "cocoa_darwin.h"
 
-static const CGFloat kPopoverWidth = 440.0;
+static const CGFloat kPopoverWidth = 520.0;
 static const CGFloat kPopoverHeight = 580.0;
-static const CGFloat kPopoverCollapsedHeight = 48.0;
+static const CGFloat kPopoverCollapsedHeight = 50.0;
 static const CGFloat kPopoverCornerRadius = 12.0;
 static const CGFloat kPopoverMargin = 8.0;
 static const CGFloat kPopoverTopGap = 6.0;

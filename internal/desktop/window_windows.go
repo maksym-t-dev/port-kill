@@ -27,12 +27,13 @@ const (
 	popoverWindowClass = "webview"
 	popoverWindowTitle = "PortKill"
 
-	popoverBaseWidth  = 440
-	popoverBaseHeight = 580
-	popoverMarginPx   = 12
-	popoverHotkeyID   = 1
-	deactivateGuardMs = 150 * time.Millisecond
-	trayToggleGuardMs = 220 * time.Millisecond
+	popoverBaseWidth       = 520
+	popoverBaseHeight      = 580
+	popoverCollapsedHeight = 50
+	popoverMarginPx        = 12
+	popoverHotkeyID        = 1
+	deactivateGuardMs      = 150 * time.Millisecond
+	trayToggleGuardMs      = 220 * time.Millisecond
 
 	gwlStyle    = -16
 	gwlExStyle  = -20
@@ -51,11 +52,14 @@ const (
 
 	hwndTopmost = ^uintptr(0) // (HWND)-1
 
-	wmDestroy  uintptr = 0x0002
-	wmActivate uintptr = 0x0006
-	wmClose    uintptr = 0x0010
-	wmHotkey   uintptr = 0x0312
-	wmApp      uintptr = 0x8000
+	wmDestroy       uintptr = 0x0002
+	wmActivate      uintptr = 0x0006
+	wmClose         uintptr = 0x0010
+	wmNCLButtonDown uintptr = 0x00A1
+	wmHotkey        uintptr = 0x0312
+	wmApp           uintptr = 0x8000
+
+	htCaption uintptr = 2
 
 	showPopoverMessageName = "PortKillTray_ShowPopover_v1"
 
@@ -95,7 +99,10 @@ var (
 	procSystemParametersInfoW     = user32.NewProc("SystemParametersInfoW")
 	procGetSystemMetrics          = user32.NewProc("GetSystemMetrics")
 	procGetCursorPos              = user32.NewProc("GetCursorPos")
+	procGetWindowRect             = user32.NewProc("GetWindowRect")
+	procReleaseCapture            = user32.NewProc("ReleaseCapture")
 	procMonitorFromPoint          = user32.NewProc("MonitorFromPoint")
+	procMonitorFromRect           = user32.NewProc("MonitorFromRect")
 	procGetMonitorInfoW           = user32.NewProc("GetMonitorInfoW")
 	procFindWindowW               = user32.NewProc("FindWindowW")
 	procPostMessageW              = user32.NewProc("PostMessageW")
@@ -193,6 +200,8 @@ type Popover struct {
 	mu                    sync.Mutex
 	visible               bool
 	pinned                bool
+	collapsed             bool
+	userPositioned        bool
 	lastShownAt           time.Time
 	lastDeactivatedHideAt time.Time
 	hotkeySpec            HotkeySpec
@@ -306,6 +315,7 @@ func bindBridge(w webview2.WebView, b *bridge.Bridge) error {
 		{"pkHideWindow", b.HideWindow},
 		{"pkSetPinned", b.SetPinned},
 		{"pkSetCollapsed", b.SetCollapsed},
+		{"pkStartDrag", b.StartDrag},
 		{"pkOpenURL", b.OpenURL},
 		{"pkOpenFolder", b.OpenFolder},
 	}
@@ -483,22 +493,37 @@ func (p *Popover) showOnUIThread() {
 	p.mu.Lock()
 	p.lastShownAt = time.Now()
 	p.visible = true
+	userPos := p.userPositioned
+	collapsed := p.collapsed
 	p.mu.Unlock()
 
-	PositionNearTray(p.hwnd)
-	showWindow(p.hwnd, swShow)
-	_, _, _ = procSetForegroundWindow.Call(uintptr(p.hwnd))
-	_, _, _ = procSetFocus.Call(uintptr(p.hwnd))
-	p.w.Eval("window.dispatchEvent(new CustomEvent('portkill:shown'))")
+	if !userPos {
+		positionNearTray(p.hwnd, collapsed)
+	}
+	if p.hwnd != 0 {
+		showWindow(p.hwnd, swShow)
+		_, _, _ = procSetForegroundWindow.Call(uintptr(p.hwnd))
+		_, _, _ = procSetFocus.Call(uintptr(p.hwnd))
+	}
+	if p.w != nil {
+		p.w.Eval("window.dispatchEvent(new CustomEvent('portkill:shown'))")
+	}
 }
 
 func (p *Popover) hideOnUIThread() {
 	p.mu.Lock()
 	p.visible = false
+	if !p.pinned {
+		p.userPositioned = false
+	}
 	p.mu.Unlock()
 
-	showWindow(p.hwnd, swHide)
-	p.w.Eval("window.dispatchEvent(new CustomEvent('portkill:hidden'))")
+	if p.hwnd != 0 {
+		showWindow(p.hwnd, swHide)
+	}
+	if p.w != nil {
+		p.w.Eval("window.dispatchEvent(new CustomEvent('portkill:hidden'))")
+	}
 }
 
 func (p *Popover) toggleOnUIThread() {
@@ -520,11 +545,14 @@ func (p *Popover) SetPinned(pinned bool) {
 	}
 	p.mu.Lock()
 	p.pinned = pinned
+	if !pinned && !p.visible {
+		p.userPositioned = false
+	}
 	p.mu.Unlock()
 }
 
-// SetCollapsed resizes the popover window to a compact header bar or full height.
-func (p *Popover) SetCollapsed(collapsed bool) {
+// StartDrag initiates a native Win32 caption drag move-loop from the current cursor position.
+func (p *Popover) StartDrag() {
 	if p == nil || p.closed.Load() {
 		return
 	}
@@ -532,17 +560,58 @@ func (p *Popover) SetCollapsed(collapsed bool) {
 		if p.hwnd == 0 {
 			return
 		}
-		work, hMon := getWorkAreaForCursor()
-		dpi := getDpiForMonitorOrWindow(hMon, p.hwnd)
-		x, y, width, height := computePopoverBounds(work, dpi)
-		if collapsed {
-			if dpi == 0 {
-				dpi = 96
-			}
-			height = int32(48 * int(dpi) / 96)
-			margin := int32(popoverMarginPx * int(dpi) / 96)
-			y = work.Bottom - height - margin
+		p.mu.Lock()
+		if !p.visible {
+			p.mu.Unlock()
+			return
 		}
+		p.userPositioned = true
+		p.mu.Unlock()
+
+		var pt point
+		if r1, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r1 == 0 {
+			return
+		}
+		lp := uintptr(uint32(uint16(pt.X)) | (uint32(uint16(pt.Y)) << 16))
+		_, _, _ = procReleaseCapture.Call()
+		_, _, _ = procPostMessageW.Call(uintptr(p.hwnd), wmNCLButtonDown, htCaption, lp)
+	})
+}
+
+// SetCollapsed resizes the popover window to a compact header bar or full height.
+func (p *Popover) SetCollapsed(collapsed bool) {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.mu.Lock()
+	p.collapsed = collapsed
+	p.mu.Unlock()
+	p.runOnUI(func() {
+		p.mu.Lock()
+		userPositioned := p.userPositioned
+		currentCollapsed := p.collapsed
+		p.mu.Unlock()
+		if p.hwnd == 0 {
+			return
+		}
+
+		var current rect
+		hasCurrent := false
+		if userPositioned && procGetWindowRect.Find() == nil {
+			if r1, _, _ := procGetWindowRect.Call(uintptr(p.hwnd), uintptr(unsafe.Pointer(&current))); r1 != 0 {
+				hasCurrent = true
+			}
+		}
+
+		var work rect
+		var hMon uintptr
+		if hasCurrent {
+			work, hMon = getWorkAreaForRect(current)
+		} else {
+			work, hMon = getWorkAreaForCursor()
+		}
+		dpi := getDpiForMonitorOrWindow(hMon, p.hwnd)
+		x, y, width, height := computeWindowBoundsForCollapse(current, hasCurrent, userPositioned, work, dpi, currentCollapsed)
 		_, _, _ = procSetWindowPos.Call(
 			uintptr(p.hwnd),
 			hwndTopmost,
@@ -607,17 +676,21 @@ func (p *Popover) applyHotkeyOnUIThread(spec HotkeySpec, enabled bool) error {
 	return nil
 }
 
-// PositionNearTray sizes hwnd to DPI-scaled 440x580 and places it in the bottom-right
+// PositionNearTray sizes hwnd to DPI-scaled 520x580 and places it in the bottom-right
 // corner of the work area on the monitor containing the cursor/tray (falling back to
 // SPI_GETWORKAREA), with a 12px margin above the taskbar.
 func PositionNearTray(hwnd windows.HWND) {
+	positionNearTray(hwnd, false)
+}
+
+func positionNearTray(hwnd windows.HWND, collapsed bool) {
 	if hwnd == 0 {
 		return
 	}
 
 	work, hMon := getWorkAreaForCursor()
 	dpi := getDpiForMonitorOrWindow(hMon, hwnd)
-	x, y, width, height := computePopoverBounds(work, dpi)
+	x, y, width, height := computeWindowBoundsForCollapse(rect{}, false, false, work, dpi, collapsed)
 
 	_, _, _ = procSetWindowPos.Call(
 		uintptr(hwnd),
@@ -662,6 +735,22 @@ func getWorkAreaForCursor() (rect, uintptr) {
 	return rect{Left: 0, Top: 0, Right: int32(cx), Bottom: int32(cy)}, 0
 }
 
+func getWorkAreaForRect(rc rect) (rect, uintptr) {
+	if procMonitorFromRect.Find() == nil && procGetMonitorInfoW.Find() == nil {
+		hMon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), monitorDefaultToNearest)
+		if hMon != 0 {
+			var mi monitorInfo
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			if ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+				if mi.RcWork.Right > mi.RcWork.Left && mi.RcWork.Bottom > mi.RcWork.Top {
+					return mi.RcWork, hMon
+				}
+			}
+		}
+	}
+	return getWorkAreaForCursor()
+}
+
 func monitorFromPoint(pt point, flags uintptr) uintptr {
 	if procMonitorFromPoint.Find() != nil {
 		return 0
@@ -677,11 +766,19 @@ func monitorFromPoint(pt point, flags uintptr) uintptr {
 }
 
 func computePopoverBounds(work rect, dpi uint32) (x, y, width, height int32) {
+	return computeWindowBoundsForCollapse(rect{}, false, false, work, dpi, false)
+}
+
+func computeWindowBoundsForCollapse(current rect, hasCurrent bool, userPositioned bool, work rect, dpi uint32, collapsed bool) (x, y, width, height int32) {
 	if dpi == 0 {
 		dpi = 96
 	}
+	baseHeight := popoverBaseHeight
+	if collapsed {
+		baseHeight = popoverCollapsedHeight
+	}
 	width = int32(popoverBaseWidth * int(dpi) / 96)
-	height = int32(popoverBaseHeight * int(dpi) / 96)
+	height = int32(baseHeight * int(dpi) / 96)
 	margin := int32(popoverMarginPx * int(dpi) / 96)
 
 	maxW := (work.Right - work.Left) - 2*margin
@@ -691,6 +788,31 @@ func computePopoverBounds(work rect, dpi uint32) (x, y, width, height int32) {
 	}
 	if maxH > 0 && height > maxH {
 		height = maxH
+	}
+
+	if userPositioned && hasCurrent {
+		x = current.Left
+		y = current.Top
+		minX := work.Left
+		maxX := work.Right - width
+		if maxX < minX {
+			x = minX
+		} else if x < minX {
+			x = minX
+		} else if x > maxX {
+			x = maxX
+		}
+
+		minY := work.Top
+		maxY := work.Bottom - height
+		if maxY < minY {
+			y = minY
+		} else if y < minY {
+			y = minY
+		} else if y > maxY {
+			y = maxY
+		}
+		return x, y, width, height
 	}
 
 	x = work.Right - width - margin

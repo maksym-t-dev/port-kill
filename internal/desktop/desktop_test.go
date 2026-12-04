@@ -185,23 +185,23 @@ func TestComputePopoverBounds_MultiMonitorAndDPI(t *testing.T) {
 	t.Run("primary 1080p at 96 DPI", func(t *testing.T) {
 		work := rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
 		x, y, w, h := computePopoverBounds(work, 96)
-		if w != 440 || h != 580 {
-			t.Fatalf("size = %dx%d, want 440x580", w, h)
+		if w != 520 || h != 580 {
+			t.Fatalf("size = %dx%d, want 520x580", w, h)
 		}
-		if x != 1920-440-12 || y != 1040-580-12 {
-			t.Fatalf("pos = (%d,%d), want (%d,%d)", x, y, 1920-440-12, 1040-580-12)
+		if x != 1920-520-12 || y != 1040-580-12 {
+			t.Fatalf("pos = (%d,%d), want (%d,%d)", x, y, 1920-520-12, 1040-580-12)
 		}
 	})
 
 	t.Run("secondary left monitor with negative X at 144 DPI", func(t *testing.T) {
 		work := rect{Left: -1920, Top: 0, Right: 0, Bottom: 1040}
 		x, y, w, h := computePopoverBounds(work, 144)
-		// 144/96 = 1.5 -> width=660, height=870, margin=18
-		if w != 660 || h != 870 {
-			t.Fatalf("size = %dx%d, want 660x870", w, h)
+		// 144/96 = 1.5 -> width=780, height=870, margin=18
+		if w != 780 || h != 870 {
+			t.Fatalf("size = %dx%d, want 780x870", w, h)
 		}
-		if x != 0-660-18 || y != 1040-870-18 {
-			t.Fatalf("pos = (%d,%d), want (%d,%d)", x, y, -678, 152)
+		if x != 0-780-18 || y != 1040-870-18 {
+			t.Fatalf("pos = (%d,%d), want (%d,%d)", x, y, -798, 152)
 		}
 	})
 
@@ -623,4 +623,196 @@ func TestApplyHotkeyOnUIThread_ClearsStateWhenRestoreFails(t *testing.T) {
 	if p.hotkeySpec != (HotkeySpec{}) {
 		t.Fatalf("expected hotkeySpec to be cleared, got %+v", p.hotkeySpec)
 	}
+}
+
+func TestStartDrag_SafeNoOpOnNilAndClosed(t *testing.T) {
+	var nilPopover *Popover
+	nilPopover.StartDrag()
+
+	dispatched := false
+	closedPopover := &Popover{
+		uiThreadID: 0,
+		closedCh:   make(chan struct{}),
+		dispatchFn: func(fn func()) {
+			dispatched = true
+			fn()
+		},
+	}
+	closedPopover.markClosed()
+	closedPopover.StartDrag()
+
+	if dispatched {
+		t.Fatal("StartDrag dispatched callback on closed popover")
+	}
+	if closedPopover.userPositioned {
+		t.Fatal("StartDrag set userPositioned on closed popover")
+	}
+
+	nullHwndDispatched := false
+	nullHwndPopover := &Popover{
+		uiThreadID: 0,
+		hwnd:       0,
+		closedCh:   make(chan struct{}),
+		dispatchFn: func(fn func()) {
+			nullHwndDispatched = true
+			fn()
+		},
+	}
+	nullHwndPopover.StartDrag()
+	if !nullHwndDispatched {
+		t.Fatal("expected StartDrag to dispatch onto UI thread")
+	}
+	if nullHwndPopover.userPositioned {
+		t.Fatal("StartDrag set userPositioned when hwnd == 0")
+	}
+}
+
+func TestComputeWindowBoundsForCollapse(t *testing.T) {
+	work := rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
+
+	t.Run("not user positioned anchors bottom-right expanded and collapsed", func(t *testing.T) {
+		xExp, yExp, wExp, hExp := computeWindowBoundsForCollapse(rect{}, false, false, work, 96, false)
+		if wExp != 520 || hExp != 580 {
+			t.Fatalf("expanded size = %dx%d, want 520x580", wExp, hExp)
+		}
+		if xExp != 1920-520-12 || yExp != 1040-580-12 {
+			t.Fatalf("expanded pos = (%d,%d), want (%d,%d)", xExp, yExp, 1920-520-12, 1040-580-12)
+		}
+
+		xCol, yCol, wCol, hCol := computeWindowBoundsForCollapse(rect{}, false, false, work, 96, true)
+		if wCol != 520 || hCol != 50 {
+			t.Fatalf("collapsed size = %dx%d, want 520x50", wCol, hCol)
+		}
+		if xCol != 1920-520-12 || yCol != 1040-50-12 {
+			t.Fatalf("collapsed pos = (%d,%d), want (%d,%d)", xCol, yCol, 1920-520-12, 1040-50-12)
+		}
+
+		// 144/96 = 1.5 -> width=780, collapsed height=75, margin=18
+		xColHi, yColHi, wColHi, hColHi := computeWindowBoundsForCollapse(rect{}, false, false, work, 144, true)
+		if wColHi != 780 || hColHi != 75 {
+			t.Fatalf("collapsed 144 DPI size = %dx%d, want 780x75", wColHi, hColHi)
+		}
+		if xColHi != 1920-780-18 || yColHi != 1040-75-18 {
+			t.Fatalf("collapsed 144 DPI pos = (%d,%d), want (%d,%d)", xColHi, yColHi, 1920-780-18, 1040-75-18)
+		}
+	})
+
+	t.Run("user positioned preserves dragged top-left across collapse and expand", func(t *testing.T) {
+		dragged := rect{Left: 240, Top: 140, Right: 760, Bottom: 720}
+		xCol, yCol, wCol, hCol := computeWindowBoundsForCollapse(dragged, true, true, work, 96, true)
+		if xCol != 240 || yCol != 140 || wCol != 520 || hCol != 50 {
+			t.Fatalf("collapsed bounds = (%d,%d,%d,%d), want (240,140,520,50)", xCol, yCol, wCol, hCol)
+		}
+
+		collapsedRect := rect{Left: xCol, Top: yCol, Right: xCol + wCol, Bottom: yCol + hCol}
+		xExp, yExp, wExp, hExp := computeWindowBoundsForCollapse(collapsedRect, true, true, work, 96, false)
+		if xExp != 240 || yExp != 140 || wExp != 520 || hExp != 580 {
+			t.Fatalf("expanded bounds = (%d,%d,%d,%d), want (240,140,520,580)", xExp, yExp, wExp, hExp)
+		}
+	})
+
+	t.Run("user positioned clamps y when expanding near bottom of work area", func(t *testing.T) {
+		nearBottom := rect{Left: 500, Top: 980, Right: 1020, Bottom: 1030}
+		xExp, yExp, wExp, hExp := computeWindowBoundsForCollapse(nearBottom, true, true, work, 96, false)
+		wantY := work.Bottom - 580 // 460
+		if xExp != 500 || yExp != wantY || wExp != 520 || hExp != 580 {
+			t.Fatalf("clamped expanded bounds = (%d,%d,%d,%d), want (500,%d,520,580)", xExp, yExp, wExp, hExp, wantY)
+		}
+	})
+
+	t.Run("user positioned on secondary negative-X monitor at 144 DPI", func(t *testing.T) {
+		leftWork := rect{Left: -1920, Top: 0, Right: 0, Bottom: 1040}
+		dragged := rect{Left: -1200, Top: 100, Right: -420, Bottom: 970}
+		xCol, yCol, wCol, hCol := computeWindowBoundsForCollapse(dragged, true, true, leftWork, 144, true)
+		// 144/96 = 1.5 -> width=780, collapsed height=75
+		if xCol != -1200 || yCol != 100 || wCol != 780 || hCol != 75 {
+			t.Fatalf("secondary monitor collapsed bounds = (%d,%d,%d,%d), want (-1200,100,780,75)", xCol, yCol, wCol, hCol)
+		}
+	})
+}
+
+func TestCollapsedStatePreservedAcrossHideAndShow(t *testing.T) {
+	t.Run("SetCollapsed tracks state even with null hwnd and survives hide/show", func(t *testing.T) {
+		p := &Popover{
+			uiThreadID: 0,
+			hwnd:       0,
+			closedCh:   make(chan struct{}),
+			dispatchFn: func(fn func()) { fn() },
+		}
+
+		p.SetCollapsed(true)
+		if !p.collapsed {
+			t.Fatal("expected collapsed = true after SetCollapsed(true)")
+		}
+
+		p.showOnUIThread()
+		if !p.visible || !p.collapsed {
+			t.Fatalf("expected visible=true and collapsed=true after show, got visible=%v collapsed=%v", p.visible, p.collapsed)
+		}
+
+		p.hideOnUIThread()
+		if p.visible || !p.collapsed {
+			t.Fatalf("expected visible=false and collapsed=true after hide, got visible=%v collapsed=%v", p.visible, p.collapsed)
+		}
+
+		p.showOnUIThread()
+		if !p.visible || !p.collapsed {
+			t.Fatalf("expected visible=true and collapsed=true after reopen, got visible=%v collapsed=%v", p.visible, p.collapsed)
+		}
+
+		p.SetCollapsed(false)
+		if p.collapsed {
+			t.Fatal("expected collapsed = false after SetCollapsed(false)")
+		}
+	})
+
+	t.Run("SetCollapsed is no-op on nil or closed popover", func(t *testing.T) {
+		var nilPopover *Popover
+		nilPopover.SetCollapsed(true)
+
+		closedPopover := &Popover{closedCh: make(chan struct{})}
+		closedPopover.markClosed()
+		closedPopover.SetCollapsed(true)
+		if closedPopover.collapsed {
+			t.Fatal("expected collapsed = false on closed popover")
+		}
+	})
+}
+
+func TestUserPositionedStateTransitions(t *testing.T) {
+	t.Run("unpinned drag resets on hide", func(t *testing.T) {
+		p := &Popover{visible: true, userPositioned: true}
+		p.hideOnUIThread()
+		if p.visible {
+			t.Fatal("expected visible = false after hideOnUIThread")
+		}
+		if p.userPositioned {
+			t.Fatal("expected userPositioned = false after hiding unpinned popover")
+		}
+	})
+
+	t.Run("unpin while visible keeps position until hide", func(t *testing.T) {
+		p := &Popover{visible: true, pinned: true, userPositioned: true}
+		p.SetPinned(false)
+		if p.pinned {
+			t.Fatal("expected pinned = false after SetPinned(false)")
+		}
+		if !p.userPositioned {
+			t.Fatal("expected userPositioned = true while still visible after unpin")
+		}
+
+		p.hideOnUIThread()
+		if p.userPositioned {
+			t.Fatal("expected userPositioned = false after hiding unpinned popover")
+		}
+	})
+
+	t.Run("drag while unpinned then pin preserves position across hide", func(t *testing.T) {
+		p := &Popover{visible: true, userPositioned: true}
+		p.SetPinned(true)
+		p.hideOnUIThread()
+		if !p.userPositioned {
+			t.Fatal("expected userPositioned = true when pinned before hide")
+		}
+	})
 }
