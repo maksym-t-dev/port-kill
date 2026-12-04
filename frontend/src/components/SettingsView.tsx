@@ -70,13 +70,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setDraft(settings);
   }, [settings]);
 
+  const hasChanges =
+    draft.hotkey !== settings.hotkey ||
+    draft.theme !== settings.theme ||
+    draft.refresh_interval_ms !== settings.refresh_interval_ms ||
+    draft.autostart !== settings.autostart ||
+    draft.show_advanced_tab !== settings.show_advanced_tab;
+
   const handleThemeSelect = (theme: ThemeName) => {
     setDraft((prev) => ({ ...prev, theme }));
     onPreviewTheme(theme);
   };
 
+  const handleCancel = () => {
+    setDraft(settings);
+    onPreviewTheme(settings.theme);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!hasChanges) return;
     await onSave(draft);
   };
 
@@ -232,22 +245,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      <div className="pk-settings-footer">
-        <button
-          type="button"
-          className="pk-btn-secondary"
-          onClick={() => {
-            setDraft(settings);
-            onPreviewTheme(settings.theme);
-          }}
-        >
-          Reset
-        </button>
-        <button type="submit" className="pk-btn-primary" disabled={isSaving}>
-          {isSaving ? "Saving…" : "Save Settings"}
-        </button>
-      </div>
-
       <section className="pk-setting-group pk-about-group" aria-label="About PortKill">
         <div className="pk-setting-title">
           <span>About {appInfo.name}</span>
@@ -268,6 +265,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </section>
+
+      {hasChanges && (
+        <div className="pk-settings-sticky-bar" role="region" aria-label="Unsaved settings actions">
+          <span className="pk-settings-sticky-label">Unsaved changes</span>
+          <div className="pk-settings-sticky-actions">
+            <button
+              type="button"
+              className="pk-btn-secondary"
+              disabled={isSaving}
+              onClick={handleCancel}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="pk-btn-primary" disabled={isSaving}>
+              {isSaving ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+      )}
     </form>
   );
 };
