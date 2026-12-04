@@ -75,6 +75,16 @@ func main() {
 				popover.Hide()
 			}
 		},
+		SetPinned: func(pinned bool) {
+			if popover != nil {
+				popover.SetPinned(pinned)
+			}
+		},
+		SetCollapsed: func(collapsed bool) {
+			if popover != nil {
+				popover.SetCollapsed(collapsed)
+			}
+		},
 		OnDevCountChanged: func(devCount int) {
 			if tr != nil {
 				tr.UpdateDevCount(devCount)

@@ -4,7 +4,7 @@
 
 import React from "react";
 import type { ActiveTab } from "../types";
-import { BoltIcon, GearIcon, RefreshIcon } from "./Icons";
+import { BoltIcon, ChevronIcon, GearIcon, PinIcon, RefreshIcon } from "./Icons";
 
 interface HeaderProps {
   activeTab: ActiveTab;
@@ -12,7 +12,12 @@ interface HeaderProps {
   devCount: number;
   totalCount: number;
   isRefreshing: boolean;
+  isPinned: boolean;
+  isCollapsed: boolean;
   onSelectTab: (tab: ActiveTab) => void;
+  onTogglePin: () => void;
+  onToggleCollapse: () => void;
+  onStartDrag: () => void;
   onRefresh: () => void;
 }
 
@@ -22,12 +27,24 @@ export const Header: React.FC<HeaderProps> = ({
   devCount,
   totalCount,
   isRefreshing,
+  isPinned,
+  isCollapsed,
   onSelectTab,
+  onTogglePin,
+  onToggleCollapse,
+  onStartDrag,
   onRefresh,
 }) => {
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea")) return;
+    onStartDrag();
+  };
+
   return (
-    <header className="pk-header">
-      <div className="pk-brand">
+    <header className="pk-header" onMouseDown={handleHeaderMouseDown}>
+      <div className="pk-brand" title="Drag to move window">
         <span className="pk-logo" aria-hidden="true">
           <BoltIcon size={13} />
         </span>
@@ -74,6 +91,28 @@ export const Header: React.FC<HeaderProps> = ({
             <GearIcon size={14} />
           </button>
         </nav>
+
+        <button
+          type="button"
+          className={`pk-icon-btn ${isPinned ? "is-pinned" : ""}`}
+          onClick={onTogglePin}
+          aria-pressed={isPinned}
+          title={isPinned ? "Unpin window" : "Pin window on top"}
+          aria-label={isPinned ? "Unpin window" : "Pin window on top"}
+        >
+          <PinIcon size={14} filled={isPinned} />
+        </button>
+
+        <button
+          type="button"
+          className={`pk-icon-btn ${isCollapsed ? "is-pinned" : ""}`}
+          onClick={onToggleCollapse}
+          aria-pressed={isCollapsed}
+          title={isCollapsed ? "Expand window" : "Collapse to compact bar"}
+          aria-label={isCollapsed ? "Expand window" : "Collapse to compact bar"}
+        >
+          <ChevronIcon size={14} direction={isCollapsed ? "down" : "up"} />
+        </button>
 
         <button
           type="button"

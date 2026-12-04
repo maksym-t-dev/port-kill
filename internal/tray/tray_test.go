@@ -7,6 +7,7 @@ package tray
 import (
 	"bytes"
 	"encoding/binary"
+	"image/png"
 	"testing"
 )
 
@@ -157,4 +158,29 @@ func TestTray_SafeCallsBeforeStart(t *testing.T) {
 	tr.UpdateDevCount(4)
 	tr.SetAutostartChecked(true)
 	tr.SetAutostartChecked(false)
+}
+
+func TestGeneratePNG_DimensionsAndDeterminism(t *testing.T) {
+	first := GeneratePNG()
+	second := GeneratePNG()
+	if !bytes.Equal(first, second) {
+		t.Fatal("GeneratePNG output is not deterministic")
+	}
+
+	img, err := png.Decode(bytes.NewReader(first))
+	if err != nil {
+		t.Fatalf("png.Decode failed: %v", err)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() != 44 || bounds.Dy() != 44 {
+		t.Fatalf("PNG dimensions = %dx%d, want 44x44", bounds.Dx(), bounds.Dy())
+	}
+	_, _, _, centerA := img.At(22, 22).RGBA()
+	if centerA == 0 {
+		t.Fatal("expected center pixel of PNG icon to be opaque")
+	}
+	_, _, _, cornerA := img.At(0, 0).RGBA()
+	if cornerA != 0 {
+		t.Fatalf("expected corner pixel of PNG icon to be transparent, got alpha=%d", cornerA)
+	}
 }

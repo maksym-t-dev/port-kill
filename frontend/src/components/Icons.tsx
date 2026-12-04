@@ -78,6 +78,48 @@ export const LockIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
   </svg>
 );
 
+export const PinIcon: React.FC<{ size?: number; filled?: boolean }> = ({
+  size = 14,
+  filled = false,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={filled ? "currentColor" : "none"}
+    stroke="currentColor"
+    aria-hidden="true"
+  >
+    <path
+      d="M15 4.5L19.5 9L16 12.5L15 16L8 9L11.5 8L15 4.5Z"
+      strokeWidth="1.8"
+      strokeLinejoin="round"
+    />
+    <path d="M11.5 12.5L4.5 19.5" strokeWidth="2" strokeLinecap="round" />
+  </svg>
+);
+
+export const ChevronIcon: React.FC<{ size?: number; direction?: "up" | "down" }> = ({
+  size = 14,
+  direction = "up",
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    aria-hidden="true"
+  >
+    <path
+      d={direction === "up" ? "M6 15L12 9L18 15" : "M6 9L12 15L18 9"}
+      strokeWidth="2.1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 export const CopyIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
   <svg
     width={size}

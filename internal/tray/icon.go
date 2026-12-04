@@ -5,9 +5,13 @@
 package tray
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"math"
 )
 
@@ -112,6 +116,50 @@ func GenerateICO() []byte {
 	}
 
 	return buf
+}
+
+// GeneratePNG returns a 44x44 RGBA PNG byte slice depicting the same Tokyo Night
+// rounded badge with a crisp cyan-blue bolt motif, sized for @2x macOS menu bar rendering.
+func GeneratePNG() []byte {
+	const (
+		pngSize    = 44
+		subSamples = 4
+		invSamples = 1.0 / float64(subSamples*subSamples)
+		scale      = float64(icoSize) / float64(pngSize)
+	)
+
+	img := image.NewNRGBA(image.Rect(0, 0, pngSize, pngSize))
+	for y := 0; y < pngSize; y++ {
+		for x := 0; x < pngSize; x++ {
+			var sumR, sumG, sumB, sumA float64
+			for sy := 0; sy < subSamples; sy++ {
+				for sx := 0; sx < subSamples; sx++ {
+					px := (float64(x) + (float64(sx)+0.5)/float64(subSamples)) * scale
+					py := (float64(y) + (float64(sy)+0.5)/float64(subSamples)) * scale
+					r, g, b, a := sampleBadgePixel(px, py)
+					sumR += r * a
+					sumG += g * a
+					sumB += b * a
+					sumA += a
+				}
+			}
+
+			alpha := sumA * invSamples
+			var outR, outG, outB, outA uint8
+			if alpha > 0.001 {
+				outR = clampU8(math.Round((sumR * invSamples) / alpha))
+				outG = clampU8(math.Round((sumG * invSamples) / alpha))
+				outB = clampU8(math.Round((sumB * invSamples) / alpha))
+				outA = clampU8(math.Round(alpha * 255.0))
+			}
+
+			img.SetNRGBA(x, y, color.NRGBA{R: outR, G: outG, B: outB, A: outA})
+		}
+	}
+
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
 }
 
 // ValidateICOHeader checks that data begins with a well-formed Windows ICO header

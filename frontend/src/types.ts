@@ -124,6 +124,9 @@ declare global {
     pkGetAppInfo?: () => Promise<AppInfoDTO>;
     pkOpenTUI?: () => Promise<boolean>;
     pkHideWindow?: () => Promise<void>;
+    pkSetPinned?: (pinned: boolean) => Promise<boolean>;
+    pkSetCollapsed?: (collapsed: boolean) => Promise<boolean>;
+    pkStartDrag?: () => Promise<void>;
     pkOpenURL?: (url: string) => Promise<ActionResponse>;
     pkOpenFolder?: (dir: string) => Promise<ActionResponse>;
   }

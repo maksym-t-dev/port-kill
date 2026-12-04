@@ -15,6 +15,9 @@ import {
   openTUI,
   openURL,
   saveSettings,
+  setCollapsed,
+  setPinned,
+  startDrag,
 } from "./api";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
@@ -58,6 +61,8 @@ export const App: React.FC = () => {
   const [appInfo, setAppInfo] = useState<AppInfoDTO>(DEFAULT_APP_INFO);
   const [previewTheme, setPreviewTheme] = useState<ThemeName | null>(null);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [isPinned, setIsPinned] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isWindowVisible, setIsWindowVisible] = useState<boolean>(
     () => !isWebViewBridge()
@@ -297,14 +302,16 @@ export const App: React.FC = () => {
           searchInputRef.current?.blur();
           return;
         }
-        e.preventDefault();
-        void hideWindow();
+        if (!isPinned) {
+          e.preventDefault();
+          void hideWindow();
+        }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, query]);
+  }, [activeTab, query, isPinned]);
 
   const rankedItems = useMemo(
     () => filterAndRankItems(items, query),
@@ -338,6 +345,10 @@ export const App: React.FC = () => {
     }
     setExpandedKey(null);
     setActiveTab(tab);
+    if (isCollapsed) {
+      setIsCollapsed(false);
+      void setCollapsed(false);
+    }
   };
 
   const handleSwitchToAdvanced = useCallback(() => {
@@ -451,15 +462,41 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleTogglePin = async () => {
+    const next = !isPinned;
+    try {
+      const applied = await setPinned(next);
+      setIsPinned(applied);
+      showToast("info", applied ? "Pinned on top of all windows" : "Unpinned window");
+    } catch {
+      showToast("error", "Could not update pin state");
+    }
+  };
+
+  const handleToggleCollapse = async () => {
+    const next = !isCollapsed;
+    try {
+      const applied = await setCollapsed(next);
+      setIsCollapsed(applied);
+    } catch {
+      showToast("error", "Could not resize window");
+    }
+  };
+
   return (
-    <div className="pk-shell">
+    <div className={`pk-shell ${isCollapsed ? "is-collapsed" : ""}`}>
       <Header
         activeTab={activeTab}
         showAdvancedTab={effectiveShowAdvancedTab}
         devCount={devCount}
         totalCount={totalCount}
         isRefreshing={isRefreshing}
+        isPinned={isPinned}
+        isCollapsed={isCollapsed}
         onSelectTab={handleSelectTab}
+        onTogglePin={() => void handleTogglePin()}
+        onToggleCollapse={() => void handleToggleCollapse()}
+        onStartDrag={() => void startDrag()}
         onRefresh={() => {
           if (activeTab === "settings") {
             void fetchPorts("dev", true);
@@ -469,7 +506,7 @@ export const App: React.FC = () => {
         }}
       />
 
-      {activeTab !== "settings" && (
+      {!isCollapsed && activeTab !== "settings" && (
         <SearchBar
           inputRef={searchInputRef}
           value={query}
@@ -482,43 +519,47 @@ export const App: React.FC = () => {
         />
       )}
 
-      <main className="pk-main">
-        {activeTab === "settings" ? (
-          <SettingsView
-            settings={settings}
-            appInfo={appInfo}
-            isSaving={isSavingSettings}
-            onPreviewTheme={(theme) => setPreviewTheme(theme)}
-            onSave={handleSaveSettings}
-            onOpenURL={(url) => void handleOpenURL(url)}
-          />
-        ) : (
-          <PortList
-            tab={activeTab}
-            rankedItems={rankedItems}
-            hiddenMatches={hiddenMatches}
-            onSwitchToAdvanced={handleSwitchToAdvanced}
-            query={query}
-            isLoading={isLoading}
-            error={listError}
-            expandedKey={expandedKey}
-            killingPids={killingPids}
-            onToggleExpand={(key) =>
-              setExpandedKey((prev) => (prev === key ? null : key))
-            }
-            onKill={handleKill}
-            onOpenURL={handleOpenURL}
-            onOpenFolder={handleOpenFolder}
-            onCopyError={(msg) => showToast("error", msg)}
-          />
-        )}
-      </main>
+      {!isCollapsed && (
+        <main className="pk-main">
+          {activeTab === "settings" ? (
+            <SettingsView
+              settings={settings}
+              appInfo={appInfo}
+              isSaving={isSavingSettings}
+              onPreviewTheme={(theme) => setPreviewTheme(theme)}
+              onSave={handleSaveSettings}
+              onOpenURL={(url) => void handleOpenURL(url)}
+            />
+          ) : (
+            <PortList
+              tab={activeTab}
+              rankedItems={rankedItems}
+              hiddenMatches={hiddenMatches}
+              onSwitchToAdvanced={handleSwitchToAdvanced}
+              query={query}
+              isLoading={isLoading}
+              error={listError}
+              expandedKey={expandedKey}
+              killingPids={killingPids}
+              onToggleExpand={(key) =>
+                setExpandedKey((prev) => (prev === key ? null : key))
+              }
+              onKill={handleKill}
+              onOpenURL={handleOpenURL}
+              onOpenFolder={handleOpenFolder}
+              onCopyError={(msg) => showToast("error", msg)}
+            />
+          )}
+        </main>
+      )}
 
-      <Footer
-        toast={toast}
-        hotkey={settings.hotkey}
-        onOpenTUI={() => void handleOpenTUI()}
-      />
+      {!isCollapsed && (
+        <Footer
+          toast={toast}
+          hotkey={settings.hotkey}
+          onOpenTUI={() => void handleOpenTUI()}
+        />
+      )}
     </div>
   );
 };

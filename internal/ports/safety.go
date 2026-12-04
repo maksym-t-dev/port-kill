@@ -46,28 +46,69 @@ var windowsCoreProcesses = map[string]string{
 }
 
 var unixCoreProcesses = map[string]string{
-	"systemd":          "System Init",
-	"init":             "System Init",
-	"launchd":          "macOS Launchd",
-	"kernel_task":      "macOS Kernel",
-	"windowserver":     "macOS WindowServer",
-	"loginwindow":      "macOS Login Window",
-	"mdnsresponder":    "macOS mDNSResponder",
-	"coreaudiod":       "macOS Core Audio",
-	"sshd":             "SSH Daemon",
-	"dbus-daemon":      "D-Bus Message Bus",
-	"dbus-broker":      "D-Bus Message Broker",
-	"systemd-journald": "Systemd Journal",
-	"systemd-udevd":    "Systemd Device Manager",
-	"systemd-resolved": "Systemd DNS Resolver",
-	"systemd-logind":   "Systemd Login Manager",
-	"networkmanager":   "NetworkManager",
-	"containerd":       "Container Runtime Daemon",
-	"xorg":             "X.Org Display Server",
-	"xwayland":         "Xwayland Display Server",
-	"wayland":          "Wayland Compositor",
-	"pipewire":         "PipeWire Media Server",
-	"pulseaudio":       "PulseAudio Sound Server",
+	"systemd":                 "System Init",
+	"init":                    "System Init",
+	"launchd":                 "macOS Launchd",
+	"kernel_task":             "macOS Kernel",
+	"windowserver":            "macOS WindowServer",
+	"loginwindow":             "macOS Login Window",
+	"mdnsresponder":           "macOS mDNSResponder",
+	"mdnsresponderhelper":     "macOS mDNSResponder Helper",
+	"coreaudiod":              "macOS Core Audio",
+	"controlcenter":           "macOS Control Center",
+	"identityservicesd":       "macOS Identity Services",
+	"rapportd":                "macOS Continuity / Rapport",
+	"sharingd":                "macOS AirDrop & Sharing",
+	"universalcontrol":        "macOS Universal Control",
+	"replicatord":             "macOS Replicator Service",
+	"ampdevicesagent":         "macOS Apple Devices Agent",
+	"ampdevicediscoveryagent": "macOS Apple Devices Discovery",
+	"apsd":                    "Apple Push Notification Service",
+	"cloudd":                  "macOS iCloud Daemon",
+	"cloudphotod":             "macOS iCloud Photos Daemon",
+	"bird":                    "macOS iCloud Drive Daemon",
+	"airplayxpchelper":        "macOS AirPlay Helper",
+	"airplayd":                "macOS AirPlay Daemon",
+	"mediaremoted":            "macOS Media Remote Daemon",
+	"trustd":                  "macOS Trust Evaluation Agent",
+	"secd":                    "macOS Security / Keychain",
+	"securityd":               "macOS Security Daemon",
+	"opendirectoryd":          "macOS Open Directory",
+	"symptomsd":               "macOS Network Diagnostics",
+	"usbmuxd":                 "macOS USB Multiplexer",
+	"bluetoothd":              "macOS Bluetooth Daemon",
+	"configd":                 "macOS System Configuration",
+	"airportd":                "macOS Wi-Fi Daemon",
+	"wifiagent":               "macOS Wi-Fi Agent",
+	"nesessionmanager":        "macOS Network Extension Manager",
+	"netbiosd":                "macOS NetBIOS Daemon",
+	"remoted":                 "macOS Remote Device Daemon",
+	"remotepairingd":          "macOS Remote Pairing Daemon",
+	"finder":                  "macOS Finder",
+	"dock":                    "macOS Dock",
+	"systemuiserver":          "macOS SystemUIServer",
+	"notificationcenter":      "macOS Notification Center",
+	"usereventagent":          "macOS User Event Agent",
+	"screensharingd":          "macOS Screen Sharing",
+	"screensharingagent":      "macOS Screen Sharing Agent",
+	"ardagent":                "macOS Remote Desktop Agent",
+	"imagent":                 "macOS Messages Agent",
+	"callservicesd":           "macOS Call Services",
+	"avconferenced":           "macOS FaceTime / AV Conference",
+	"sshd":                    "SSH Daemon",
+	"dbus-daemon":             "D-Bus Message Bus",
+	"dbus-broker":             "D-Bus Message Broker",
+	"systemd-journald":        "Systemd Journal",
+	"systemd-udevd":           "Systemd Device Manager",
+	"systemd-resolved":        "Systemd DNS Resolver",
+	"systemd-logind":          "Systemd Login Manager",
+	"networkmanager":          "NetworkManager",
+	"containerd":              "Container Runtime Daemon",
+	"xorg":                    "X.Org Display Server",
+	"xwayland":                "Xwayland Display Server",
+	"wayland":                 "Wayland Compositor",
+	"pipewire":                "PipeWire Media Server",
+	"pulseaudio":              "PulseAudio Sound Server",
 }
 
 // IsContainerHostName reports whether procName is a shared container runtime host daemon
@@ -84,10 +125,16 @@ func IsContainerHostName(procName string) bool {
 
 // AssessSafety determines whether terminating a process requires explicit confirmation or protection.
 func AssessSafety(pid int32, procName string, accessDenied bool) (bool, string) {
-	return assessSafetyForOS(runtime.GOOS, pid, procName, accessDenied)
+	return assessSafetyForOS(runtime.GOOS, pid, procName, "", accessDenied)
 }
 
-func assessSafetyForOS(goos string, pid int32, procName string, accessDenied bool) (bool, string) {
+// AssessSafetyWithExe determines whether terminating a process requires protection,
+// also considering the executable path (e.g. Apple SIP-protected system binaries on macOS).
+func AssessSafetyWithExe(pid int32, procName, exePath string, accessDenied bool) (bool, string) {
+	return assessSafetyForOS(runtime.GOOS, pid, procName, exePath, accessDenied)
+}
+
+func assessSafetyForOS(goos string, pid int32, procName, exePath string, accessDenied bool) (bool, string) {
 	if pid <= 0 {
 		return true, "System Idle Process"
 	}
@@ -114,6 +161,11 @@ func assessSafetyForOS(goos string, pid int32, procName string, accessDenied boo
 		if reason, ok := unixCoreProcesses[name]; ok {
 			return true, reason
 		}
+		if goos == "darwin" {
+			if reason, ok := assessDarwinSystemPath(exePath); ok {
+				return true, reason
+			}
+		}
 	}
 
 	if accessDenied {
@@ -121,4 +173,22 @@ func assessSafetyForOS(goos string, pid int32, procName string, accessDenied boo
 	}
 
 	return false, ""
+}
+
+func assessDarwinSystemPath(exePath string) (string, bool) {
+	p := strings.TrimSpace(exePath)
+	if p == "" {
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(p, "/System/Library/"),
+		strings.HasPrefix(p, "/System/Volumes/Preboot/Cryptexes/OS/System/Library/"):
+		return "macOS System Service", true
+	case strings.HasPrefix(p, "/usr/libexec/"):
+		return "macOS System Daemon", true
+	case strings.HasPrefix(p, "/usr/sbin/"):
+		return "macOS System Binary", true
+	default:
+		return "", false
+	}
 }

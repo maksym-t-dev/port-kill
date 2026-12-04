@@ -200,6 +200,9 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 		}
 
 		status := normalizeSocketStatus(proto, c.Status, c.Raddr)
+		if status == "CLOSED" {
+			continue
+		}
 
 		if !opts.IncludeAll && status != "LISTEN" {
 			continue
@@ -226,7 +229,7 @@ func (s *GopsutilScanner) Scan(ctx context.Context, opts ScanOptions) ([]PortEnt
 			}
 		}
 
-		isSys, sysReason := AssessSafety(c.Pid, meta.name, meta.accessDenied)
+		isSys, sysReason := AssessSafetyWithExe(c.Pid, meta.name, meta.exe, meta.accessDenied)
 		tag, cat := Classify(c.Laddr.Port, meta.name, meta.cmdline, isSys)
 
 		family := "IPv4"
