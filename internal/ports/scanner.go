@@ -401,11 +401,9 @@ func applyContainerEnrichment(entries []PortEntry, published map[ContainerPortKe
 
 	for i := range entries {
 		e := &entries[i]
-		matched := false
 
 		if len(normalized) > 0 && isContainerRuntimeProcess(e.ProcessName) {
 			if info, ok := matchPublishedContainer(normalized, e.Protocol, e.Port, e.LocalAddr); ok {
-				matched = true
 				e.ContainerID = info.ID
 				e.ContainerName = info.Name
 				e.ContainerImage = info.Image
@@ -418,7 +416,7 @@ func applyContainerEnrichment(entries []PortEntry, published map[ContainerPortKe
 			}
 		}
 
-		if IsContainerHostName(e.ProcessName) && (e.Category == CategoryContainer || matched) {
+		if IsContainerHostName(e.ProcessName) {
 			e.ContainerHost = true
 		}
 	}
@@ -552,6 +550,7 @@ func inspectProcess(
 		if nameErr != nil || name == "" {
 			name = resolveName(pid)
 		}
+		emptyName := name == ""
 		if name == "" {
 			name = fmt.Sprintf("pid-%d", pid)
 		}
@@ -571,7 +570,7 @@ func inspectProcess(
 			meta.username = user
 		}
 
-		meta.accessDenied = detectAccessDenied(ctErr, nameErr, cmdErr, exeErr, meta.cmdline, meta.exe)
+		meta.accessDenied = detectAccessDenied(ctErr, nameErr, cmdErr, exeErr, meta.cmdline, meta.exe) || (emptyName && cmdErr != nil && exeErr != nil)
 	}
 
 	if cwd, err := ops.cwd(ctx, p); err == nil {
@@ -651,7 +650,8 @@ func isAccessDeniedErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) ||
+		os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())

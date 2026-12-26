@@ -231,6 +231,9 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"conhost.exe",
 		"wmiprvse.exe",
 		`C:\Windows\System32\svchost.exe`,
+		"lsass.exe",
+		"trustedinstaller.exe",
+		"wslservice.exe",
 	}
 	winPID := testutil.SafePID(3)
 	for _, proc := range winProcs {
@@ -260,6 +263,9 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"pipewire",
 		"/sbin/init",
 		"/usr/lib/systemd/systemd",
+		"tccd",
+		"syspolicyd",
+		"endpointsecurityd",
 	}
 	unixPID := testutil.SafePID(4)
 	for _, proc := range unixProcs {
@@ -269,6 +275,9 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 	}
 	for _, sysExe := range []string{
 		"/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+		"/system/library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
+		"/System/Applications/Safari.app/Contents/MacOS/Safari",
+		"/System/Cryptexes/App/usr/bin/helper",
 		"/System/Library/PrivateFrameworks/ReplicatorCore.framework/Support/replicatord",
 		"/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
 		"/usr/libexec/rapportd",
@@ -282,6 +291,8 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 		"/opt/homebrew/bin/node",
 		"/usr/bin/python3",
 		"/Applications/Docker.app/Contents/MacOS/Docker",
+		"/System/Library/../tmp/foo",
+		"/System/Library/../../Users/dev/bin/app",
 	} {
 		if sys, reason := assessSafetyForOS("darwin", unixPID, "node", userExe, false); sys {
 			t.Errorf("expected user executable %q not to be protected, got reason=%q", userExe, reason)
@@ -295,6 +306,11 @@ func TestAssessSafetyCoreProcesses(t *testing.T) {
 	}
 	if IsContainerHostName("vpnkit") || IsContainerHostName("docker-proxy") {
 		t.Error("vpnkit/docker-proxy must not match IsContainerHostName")
+	}
+	for _, runtimeName := range []string{"orbstack", "podman", "limactl", "colima", "gvproxy", "rootlesskit"} {
+		if !IsContainerHostName(runtimeName) {
+			t.Errorf("expected %q to match IsContainerHostName", runtimeName)
+		}
 	}
 }
 

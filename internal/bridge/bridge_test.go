@@ -8,10 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,6 +306,15 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 			// Intentionally false to prove AssessSafety still protects core OS processes.
 			IsSystem: false,
 		},
+		{
+			Port:        4450,
+			Protocol:    ports.ProtoTCP,
+			Status:      "LISTEN",
+			PID:         coreSystemPID(),
+			ProcessName: "custom-kernel-alias",
+			// Intentionally false to prove AssessSafety still protects core OS kernel/init PID.
+			IsSystem: false,
+		},
 	}
 
 	scanner := &mockScanner{entries: entries}
@@ -334,6 +345,16 @@ func TestKillPort_BlocksSystemProcesses(t *testing.T) {
 		if resp.Error != protectedProcessError {
 			t.Fatalf("KillPort(%d) error = %q, want %q", pid, resp.Error, protectedProcessError)
 		}
+	}
+
+	// Uncached core system PID must be rejected by the active-port-list allowlist without invoking killer.
+	uncachedBridge := New(&mockScanner{}, killer, config.Default(), HostHooks{})
+	uncachedResp, err := uncachedBridge.KillPort(coreSystemPID(), false, false)
+	if err != nil {
+		t.Fatalf("KillPort(uncached %d) returned unexpected error: %v", coreSystemPID(), err)
+	}
+	if uncachedResp.Success || !strings.Contains(uncachedResp.Error, "not in the active port list") {
+		t.Fatalf("KillPort(uncached %d) = %+v, want not-in-active-port-list error", coreSystemPID(), uncachedResp)
 	}
 
 	if len(killer.calls) != 0 {
@@ -411,68 +432,63 @@ func TestKillPort_BlocksUncachedSystemAndInaccessibleProcesses(t *testing.T) {
 	killer := &mockKiller{}
 	b := New(&mockScanner{}, killer, config.Default(), HostHooks{})
 
-	// 1. Uncached core OS process must be blocked via live inspection + AssessSafety.
-	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
-		return processInfo{name: coreSystemProcessName()}, nil
-	}
-	sysResp, err := b.KillPort(sysPID, false, false)
-	if err != nil {
-		t.Fatalf("KillPort(uncached system) unexpected error: %v", err)
-	}
-	if sysResp.Success || sysResp.Error != protectedProcessError {
-		t.Fatalf("expected uncached system process blocked with %q, got %+v", protectedProcessError, sysResp)
+	cases := []struct {
+		name    string
+		pid     int32
+		inspect processInspector
+	}{
+		{
+			name: "uncached core OS process",
+			pid:  sysPID,
+			inspect: func(_ context.Context, _ int32) (processInfo, error) {
+				return processInfo{name: coreSystemProcessName()}, nil
+			},
+		},
+		{
+			name: "uncached access denied error",
+			pid:  deniedErrPID,
+			inspect: func(_ context.Context, _ int32) (processInfo, error) {
+				return processInfo{}, os.ErrPermission
+			},
+		},
+		{
+			name: "uncached accessDenied flag",
+			pid:  deniedFlagPID,
+			inspect: func(_ context.Context, _ int32) (processInfo, error) {
+				return processInfo{name: "protected-svc.exe", accessDenied: true}, nil
+			},
+		},
+		{
+			name: "uncached notFound process",
+			pid:  missingPID,
+			inspect: func(_ context.Context, _ int32) (processInfo, error) {
+				return processInfo{notFound: true}, nil
+			},
+		},
+		{
+			name: "uncached normal user process",
+			pid:  normalPID,
+			inspect: func(_ context.Context, _ int32) (processInfo, error) {
+				return processInfo{name: "node.exe", createTime: 1700000000000}, nil
+			},
+		},
 	}
 
-	// 2. Uncached process returning access denied (via error) must be blocked.
-	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
-		return processInfo{}, os.ErrPermission
-	}
-	deniedResp, err := b.KillPort(deniedErrPID, false, false)
-	if err != nil {
-		t.Fatalf("KillPort(uncached access denied) unexpected error: %v", err)
-	}
-	if deniedResp.Success || deniedResp.Error != protectedProcessError {
-		t.Fatalf("expected uncached access-denied process blocked with %q, got %+v", protectedProcessError, deniedResp)
-	}
-
-	// 3. Uncached process returning accessDenied flag must also be blocked.
-	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
-		return processInfo{name: "protected-svc.exe", accessDenied: true}, nil
-	}
-	flagDeniedResp, err := b.KillPort(deniedFlagPID, false, false)
-	if err != nil {
-		t.Fatalf("KillPort(uncached accessDenied flag) unexpected error: %v", err)
-	}
-	if flagDeniedResp.Success || flagDeniedResp.Error != protectedProcessError {
-		t.Fatalf("expected uncached accessDenied-flagged process blocked with %q, got %+v", protectedProcessError, flagDeniedResp)
-	}
-
-	// 4. Uncached non-running process must not invoke killer.
-	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
-		return processInfo{notFound: true}, nil
-	}
-	missingResp, err := b.KillPort(missingPID, false, false)
-	if err != nil {
-		t.Fatalf("KillPort(uncached notFound) unexpected error: %v", err)
-	}
-	if missingResp.Success || missingResp.Error == "" {
-		t.Fatalf("expected uncached missing process to fail cleanly, got %+v", missingResp)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b.inspectProcess = tc.inspect
+			resp, err := b.KillPort(tc.pid, false, false)
+			if err != nil {
+				t.Fatalf("KillPort(%s) unexpected error: %v", tc.name, err)
+			}
+			if resp.Success || !strings.Contains(resp.Error, "not in the active port list") {
+				t.Fatalf("expected %s rejected with not-in-active-port-list error, got %+v", tc.name, resp)
+			}
+		})
 	}
 
 	if len(killer.calls) != 0 {
-		t.Fatalf("killer.Kill must not be called for blocked/missing uncached PIDs, got %+v", killer.calls)
-	}
-
-	// 5. Uncached normal accessible user process should succeed.
-	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
-		return processInfo{name: "node.exe", createTime: 1700000000000}, nil
-	}
-	okResp, err := b.KillPort(normalPID, false, false)
-	if err != nil {
-		t.Fatalf("KillPort(uncached normal) unexpected error: %v", err)
-	}
-	if !okResp.Success || len(killer.calls) != 1 || killer.calls[0].pid != normalPID {
-		t.Fatalf("expected uncached normal process to be killed, resp=%+v calls=%+v", okResp, killer.calls)
+		t.Fatalf("killer.Kill must never be called for any uncached PID, got %+v", killer.calls)
 	}
 }
 
@@ -760,27 +776,55 @@ func TestKillPort_ContainerHostConfirmation(t *testing.T) {
 		t.Fatalf("expected confirmed container host kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
 	}
 
-	// 3. Uncached dockerd detected via ports.IsContainerHostName(info.name).
+	// 3. Uncached dockerd must be rejected before live inspection.
 	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
 		return processInfo{name: "dockerd", createTime: 1700000004000}, nil
 	}
 	resp, err = b.KillPort(uncachedDockerPID, false, false)
 	if err != nil {
-		t.Fatalf("KillPort(uncached dockerd unconfirmed) error: %v", err)
+		t.Fatalf("KillPort(uncached dockerd) error: %v", err)
 	}
-	if resp.Success || resp.Error != "Confirmation required to terminate Docker container host process" {
-		t.Fatalf("expected confirmation required for uncached dockerd, got %+v", resp)
+	if resp.Success || !strings.Contains(resp.Error, "not in the active port list") {
+		t.Fatalf("expected uncached dockerd rejected with not-in-active-port-list error, got %+v", resp)
 	}
 	if len(killer.safeCalls) != 1 {
-		t.Fatalf("killer must not be called for unconfirmed uncached dockerd, got %+v", killer.safeCalls)
+		t.Fatalf("killer must not be called for uncached dockerd, got %+v", killer.safeCalls)
+	}
+
+	// 4. Once cached (even with ContainerHost=false), dockerd is detected via ports.IsContainerHostName(info.name).
+	scanner.entries = append(scanner.entries, ports.PortEntry{
+		Port:          2375,
+		Protocol:      ports.ProtoTCP,
+		Family:        "IPv4",
+		LocalAddr:     "127.0.0.1",
+		Status:        "LISTEN",
+		PID:           uncachedDockerPID,
+		ProcessName:   "dockerd",
+		CreateTime:    1700000004000,
+		Category:      ports.CategoryContainer,
+		ContainerHost: false,
+	})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("second ListPorts failed: %v", err)
+	}
+
+	resp, err = b.KillPort(uncachedDockerPID, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(cached dockerd unconfirmed) error: %v", err)
+	}
+	if resp.Success || resp.Error != "Confirmation required to terminate Docker container host process" {
+		t.Fatalf("expected confirmation required for cached dockerd, got %+v", resp)
+	}
+	if len(killer.safeCalls) != 1 {
+		t.Fatalf("killer must not be called for unconfirmed cached dockerd, got %+v", killer.safeCalls)
 	}
 
 	resp, err = b.KillPort(uncachedDockerPID, true, true)
 	if err != nil {
-		t.Fatalf("KillPort(uncached dockerd confirmed) error: %v", err)
+		t.Fatalf("KillPort(cached dockerd confirmed) error: %v", err)
 	}
 	if !resp.Success || len(killer.safeCalls) != 2 {
-		t.Fatalf("expected confirmed uncached dockerd kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
+		t.Fatalf("expected confirmed cached dockerd kill to succeed, resp=%+v calls=%+v", resp, killer.safeCalls)
 	}
 	if killer.safeCalls[1].opts.Mode != process.ModeTree || killer.safeCalls[1].opts.ExpectedCreateTime != 1700000004000 {
 		t.Fatalf("unexpected SafeKiller options for dockerd: %+v", killer.safeCalls[1])
@@ -1073,20 +1117,29 @@ func TestListPorts_HiddenItemsInDevAndEmptyInAdvanced(t *testing.T) {
 	}
 	b.mu.Unlock()
 
+	visibleResolved := filepath.Clean(visibleDir)
+	if r, err := filepath.EvalSymlinks(visibleDir); err == nil {
+		visibleResolved = filepath.Clean(r)
+	}
+	hiddenResolved := filepath.Clean(hiddenDir)
+	if r, err := filepath.EvalSymlinks(hiddenDir); err == nil {
+		hiddenResolved = filepath.Clean(r)
+	}
+
 	if devCacheCount != 5 {
 		t.Fatalf("expected 5 cached PIDs in lastEntries after dev scan, got %d", devCacheCount)
 	}
 	if _, ok := devAllowedURLs["http://localhost:3000"]; !ok {
 		t.Fatalf("expected visible dev URL in allowedURLs, got %+v", devAllowedURLs)
 	}
-	if _, ok := devAllowedURLs["http://localhost:135"]; !ok {
-		t.Fatalf("expected hidden listening system URL in allowedURLs, got %+v", devAllowedURLs)
+	if _, ok := devAllowedURLs["http://localhost:135"]; ok {
+		t.Fatalf("hidden listening system URL must NOT be in allowedURLs after dev scan, got %+v", devAllowedURLs)
 	}
-	if _, ok := devAllowedFolders[filepath.Clean(visibleDir)]; !ok {
+	if _, ok := devAllowedFolders[visibleResolved]; !ok {
 		t.Fatalf("expected visible Cwd in allowedFolders, got %+v", devAllowedFolders)
 	}
-	if _, ok := devAllowedFolders[filepath.Clean(hiddenDir)]; !ok {
-		t.Fatalf("expected hidden Cwd in allowedFolders, got %+v", devAllowedFolders)
+	if _, ok := devAllowedFolders[hiddenResolved]; ok {
+		t.Fatalf("hidden Cwd must NOT be in allowedFolders after dev scan, got %+v", devAllowedFolders)
 	}
 
 	byPID := make(map[int32]HiddenPortItem, len(devResp.HiddenItems))
@@ -1177,11 +1230,348 @@ func TestListPorts_HiddenItemsInDevAndEmptyInAdvanced(t *testing.T) {
 
 	b.mu.Lock()
 	advCacheCount := len(b.lastEntries)
-	advURLCount := len(b.allowedURLs)
-	advFolderCount := len(b.allowedFolders)
+	_, advHasHiddenURL := b.allowedURLs["http://localhost:135"]
+	_, advHasVisibleURL := b.allowedURLs["http://localhost:3000"]
+	_, advHasHiddenFolder := b.allowedFolders[hiddenResolved]
+	_, advHasVisibleFolder := b.allowedFolders[visibleResolved]
 	b.mu.Unlock()
-	if advCacheCount != devCacheCount || advURLCount != len(devAllowedURLs) || advFolderCount != len(devAllowedFolders) {
-		t.Fatalf("expected identical cache/allowlist state between dev and advanced: dev=(%d,%d,%d) adv=(%d,%d,%d)",
-			devCacheCount, len(devAllowedURLs), len(devAllowedFolders), advCacheCount, advURLCount, advFolderCount)
+	if advCacheCount != devCacheCount {
+		t.Fatalf("expected identical lastEntries cache count between dev and advanced: dev=%d adv=%d", devCacheCount, advCacheCount)
+	}
+	if !advHasVisibleURL || !advHasHiddenURL {
+		t.Fatalf("expected both visible and hidden listening URLs allowlisted after advanced scan (visible=%v hidden=%v)", advHasVisibleURL, advHasHiddenURL)
+	}
+	if !advHasVisibleFolder || !advHasHiddenFolder {
+		t.Fatalf("expected both visible and hidden Cwds allowlisted after advanced scan (visible=%v hidden=%v)", advHasVisibleFolder, advHasHiddenFolder)
+	}
+}
+
+type blockingScanner struct {
+	scanFn func(ctx context.Context, opts ports.ScanOptions) ([]ports.PortEntry, error)
+}
+
+func (s *blockingScanner) Scan(ctx context.Context, opts ports.ScanOptions) ([]ports.PortEntry, error) {
+	return s.scanFn(ctx, opts)
+}
+
+func TestBridgeConcurrentStress(t *testing.T) {
+	dir := t.TempDir()
+	entries := sampleEntries()
+	entries[0].Cwd = dir
+
+	b := New(&mockScanner{entries: entries}, &mockSafeKiller{}, config.Default(), HostHooks{
+		OpenURL:        func(string) error { return nil },
+		OpenFolder:     func(string) error { return nil },
+		SaveConfigFunc: func(config.Config) error { return nil },
+		GetAutostart:   func() (bool, error) { return false, nil },
+		SetAutostart:   func(bool) error { return nil },
+		ApplyHotkey:    func(string) error { return nil },
+	})
+	b.inspectProcess = func(_ context.Context, pid int32) (processInfo, error) {
+		return processInfo{name: "node.exe", createTime: 1700000001001}, nil
+	}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 25 {
+				tab := "dev"
+				if (idx+j)%2 == 0 {
+					tab = "advanced"
+				}
+				_, _ = b.ListPorts(tab)
+				_, _ = b.KillPort(sampleNodePID, false, false)
+				_, _ = b.OpenURL("http://localhost:3000")
+				_, _ = b.OpenFolder(dir)
+				_, _ = b.SaveSettings(SettingsDTO{
+					Hotkey:            "none",
+					Theme:             "nord",
+					RefreshIntervalMs: 1000 + j*10,
+					ShowAdvancedTab:   j%2 == 0,
+					Autostart:         idx%2 == 0,
+				})
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestSaveSettings_SecurityClampingRollbackAndHotkeyValidation(t *testing.T) {
+	t.Run("clamps extreme RefreshIntervalMs", func(t *testing.T) {
+		var lastSaved config.Config
+		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+			SaveConfigFunc: func(cfg config.Config) error {
+				lastSaved = cfg
+				return nil
+			},
+		})
+
+		cases := []struct {
+			name string
+			in   int
+			want int
+		}{
+			{name: "negative", in: -500, want: config.MinRefreshIntervalMs},
+			{name: "zero", in: 0, want: config.MinRefreshIntervalMs},
+			{name: "above max", in: config.MaxRefreshIntervalMs + 1, want: config.MaxRefreshIntervalMs},
+			{name: "math.MaxInt", in: math.MaxInt, want: config.MaxRefreshIntervalMs},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dto, err := b.SaveSettings(SettingsDTO{
+					Hotkey:            "none",
+					Theme:             "tokyo-night",
+					RefreshIntervalMs: tc.in,
+				})
+				if err != nil {
+					t.Fatalf("SaveSettings(%d) unexpected error: %v", tc.in, err)
+				}
+				if dto.RefreshIntervalMs != tc.want || lastSaved.RefreshIntervalMs != tc.want {
+					t.Fatalf("RefreshIntervalMs(%d) = dto:%d saved:%d, want %d", tc.in, dto.RefreshIntervalMs, lastSaved.RefreshIntervalMs, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rolls back autostart when SaveConfigFunc fails", func(t *testing.T) {
+		autostart := false
+		var setHistory []bool
+		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+			GetAutostart: func() (bool, error) {
+				return autostart, nil
+			},
+			SetAutostart: func(enabled bool) error {
+				setHistory = append(setHistory, enabled)
+				autostart = enabled
+				return nil
+			},
+			SaveConfigFunc: func(config.Config) error {
+				return errors.New("disk full")
+			},
+		})
+
+		_, err := b.SaveSettings(SettingsDTO{
+			Hotkey:            "none",
+			Theme:             "nord",
+			RefreshIntervalMs: 1500,
+			Autostart:         true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "disk full") {
+			t.Fatalf("expected SaveConfigFunc error, got %v", err)
+		}
+		if autostart {
+			t.Fatal("expected autostart rolled back to false")
+		}
+		if len(setHistory) != 2 || !setHistory[0] || setHistory[1] {
+			t.Fatalf("expected SetAutostart history [true, false], got %v", setHistory)
+		}
+	})
+
+	t.Run("rejects oversized Hotkey", func(t *testing.T) {
+		saveCalled := false
+		b := New(&mockScanner{}, &mockKiller{}, config.Default(), HostHooks{
+			SaveConfigFunc: func(config.Config) error {
+				saveCalled = true
+				return nil
+			},
+		})
+
+		oversized := strings.Repeat("A", config.MaxHotkeyLen+1)
+		_, err := b.SaveSettings(SettingsDTO{
+			Hotkey:            oversized,
+			Theme:             "tokyo-night",
+			RefreshIntervalMs: 1500,
+		})
+		if err == nil {
+			t.Fatal("expected error for oversized hotkey")
+		}
+		if saveCalled {
+			t.Fatal("SaveConfigFunc must not be called for oversized hotkey")
+		}
+	})
+}
+
+func TestToPortItem_SanitizesNetworkAndKeyFields(t *testing.T) {
+	entry := ports.PortEntry{
+		Port:        8080,
+		Protocol:    ports.Protocol("TCP\x1b[31m\u202E"),
+		Family:      "IPv4\x1b[2J\x07",
+		LocalAddr:   "127.0.0.1\r\n",
+		RemoteAddr:  "10.0.0.1:9000\x1b]0;Evil\x07\u2066",
+		Status:      "ESTABLISHED\x1b[32m",
+		PID:         testutil.SafePID(77),
+		Category:    ports.Category("web\x1b[33m\u202E"),
+		ContainerID: "deadbeef\x1b[1m\x00",
+	}
+
+	item := toPortItem(entry, false)
+	for name, val := range map[string]string{
+		"Protocol":    item.Protocol,
+		"Family":      item.Family,
+		"LocalAddr":   item.LocalAddr,
+		"RemoteAddr":  item.RemoteAddr,
+		"Status":      item.Status,
+		"Category":    item.Category,
+		"ContainerID": item.ContainerID,
+		"Key":         item.Key,
+	} {
+		if strings.ContainsAny(val, "\x1b\x00\x07\r\n") || strings.Contains(val, "\u202E") || strings.Contains(val, "\u2066") || strings.Contains(val, "Evil") {
+			t.Fatalf("%s contains unsanitized control/ANSI/BiDi characters: %q", name, val)
+		}
+	}
+	if item.Protocol != "TCP" || item.Family != "IPv4" || item.Status != "ESTABLISHED" || item.Category != "web" || item.ContainerID != "deadbeef" {
+		t.Fatalf("unexpected sanitized field values: %+v", item)
+	}
+	if !strings.Contains(item.Key, "ESTABLISHED") || !strings.Contains(item.Key, "10.0.0.1:9000") {
+		t.Fatalf("expected Key to contain sanitized status and remoteAddr, got %q", item.Key)
+	}
+}
+
+func TestKillPort_FailsClosedOnDoubleZeroCreateTimeOrEmptyLiveName(t *testing.T) {
+	pid := testutil.SafePID(88)
+	entries := []ports.PortEntry{
+		{
+			Port:        3000,
+			Protocol:    ports.ProtoTCP,
+			Status:      "LISTEN",
+			PID:         pid,
+			ProcessName: "node.exe",
+			CreateTime:  0,
+		},
+	}
+
+	killer := &mockSafeKiller{}
+	b := New(&mockScanner{entries: entries}, killer, config.Default(), HostHooks{})
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("ListPorts failed: %v", err)
+	}
+
+	// Double-zero CreateTime (cached == 0 and live == 0) must fail closed.
+	b.inspectProcess = func(_ context.Context, _ int32) (processInfo, error) {
+		return processInfo{name: "node.exe", createTime: 0}, nil
+	}
+	resp, err := b.KillPort(pid, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(double-zero CT) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(strings.ToLower(resp.Error), "cannot verify process identity") {
+		t.Fatalf("expected double-zero CreateTime to fail closed, got %+v", resp)
+	}
+
+	// Empty / whitespace-only live process name with positive createTime must fail closed.
+	b.inspectProcess = func(_ context.Context, _ int32) (processInfo, error) {
+		return processInfo{name: "   ", createTime: 1700000005000}, nil
+	}
+	resp, err = b.KillPort(pid, false, false)
+	if err != nil {
+		t.Fatalf("KillPort(empty live name) error: %v", err)
+	}
+	if resp.Success || !strings.Contains(strings.ToLower(resp.Error), "cannot verify process identity") {
+		t.Fatalf("expected empty live name to fail closed, got %+v", resp)
+	}
+
+	if len(killer.safeCalls) != 0 || len(killer.calls) != 0 {
+		t.Fatalf("killer must not be called when identity cannot be verified, safeCalls=%+v calls=%+v", killer.safeCalls, killer.calls)
+	}
+}
+
+func TestListPorts_OutOfOrderScanDoesNotOverwriteNewerCacheOrAllowlist(t *testing.T) {
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+	oldPID := testutil.SafePID(91)
+	newPID := testutil.SafePID(92)
+
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var callNum int
+	var callMu sync.Mutex
+
+	scanner := &blockingScanner{
+		scanFn: func(_ context.Context, _ ports.ScanOptions) ([]ports.PortEntry, error) {
+			callMu.Lock()
+			callNum++
+			n := callNum
+			callMu.Unlock()
+			if n == 1 {
+				close(oldStarted)
+				<-releaseOld
+				return []ports.PortEntry{{
+					Port:        3001,
+					Protocol:    ports.ProtoTCP,
+					Status:      "LISTEN",
+					PID:         oldPID,
+					ProcessName: "old.exe",
+					Cwd:         oldDir,
+				}}, nil
+			}
+			return []ports.PortEntry{{
+				Port:        4001,
+				Protocol:    ports.ProtoTCP,
+				Status:      "LISTEN",
+				PID:         newPID,
+				ProcessName: "new.exe",
+				Cwd:         newDir,
+			}}, nil
+		},
+	}
+
+	var devCounts []int
+	var countsMu sync.Mutex
+	b := New(scanner, &mockKiller{}, config.Default(), HostHooks{
+		OpenURL:    func(string) error { return nil },
+		OpenFolder: func(string) error { return nil },
+		OnDevCountChanged: func(c int) {
+			countsMu.Lock()
+			devCounts = append(devCounts, c)
+			countsMu.Unlock()
+		},
+	})
+
+	oldDone := make(chan error, 1)
+	go func() {
+		_, err := b.ListPorts("dev")
+		oldDone <- err
+	}()
+	<-oldStarted
+
+	// Second scan completes first with newer entry.
+	if _, err := b.ListPorts("dev"); err != nil {
+		t.Fatalf("newer ListPorts failed: %v", err)
+	}
+
+	// Now let the older scan finish.
+	close(releaseOld)
+	if err := <-oldDone; err != nil {
+		t.Fatalf("older ListPorts failed: %v", err)
+	}
+
+	b.mu.Lock()
+	_, hasOldPID := b.lastEntries[oldPID]
+	_, hasNewPID := b.lastEntries[newPID]
+	b.mu.Unlock()
+	if hasOldPID || !hasNewPID {
+		t.Fatalf("stale scan overwrote lastEntries: hasOld=%v hasNew=%v", hasOldPID, hasNewPID)
+	}
+
+	if resp, _ := b.OpenURL("http://localhost:3001"); resp.Success {
+		t.Fatalf("stale URL must not be allowlisted after out-of-order completion")
+	}
+	if resp, _ := b.OpenURL("http://localhost:4001"); !resp.Success {
+		t.Fatalf("newer URL must remain allowlisted, got %+v", resp)
+	}
+	if resp, _ := b.OpenFolder(oldDir); resp.Success {
+		t.Fatalf("stale folder must not be allowlisted after out-of-order completion")
+	}
+	if resp, _ := b.OpenFolder(newDir); !resp.Success {
+		t.Fatalf("newer folder must remain allowlisted, got %+v", resp)
+	}
+
+	countsMu.Lock()
+	gotCountCalls := len(devCounts)
+	countsMu.Unlock()
+	if gotCountCalls != 1 {
+		t.Fatalf("expected OnDevCountChanged called only once for committed scan, got %d", gotCountCalls)
 	}
 }

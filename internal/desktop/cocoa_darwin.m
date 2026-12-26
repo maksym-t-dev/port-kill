@@ -24,7 +24,14 @@ static const UInt32 kHotkeyID = 1;
 static NSString *const kBridgeInitScript =
     @"(function() {"
     @"  if (window.__pkBridgeReady) return;"
-    @"  window.__pkBridgeReady = true;"
+    @"  function defineImmutable(name, value) {"
+    @"    Object.defineProperty(window, name, {"
+    @"      value: value,"
+    @"      writable: false,"
+    @"      configurable: false"
+    @"    });"
+    @"  }"
+    @"  defineImmutable('__pkBridgeReady', true);"
     @"  let nextId = 1;"
     @"  const pending = new Map();"
     @"  function invoke(method, args) {"
@@ -38,30 +45,30 @@ static NSString *const kBridgeInitScript =
     @"      });"
     @"    });"
     @"  }"
-    @"  window.__pkResolve = function(id, value) {"
+    @"  defineImmutable('__pkResolve', function(id, value) {"
     @"    const entry = pending.get(id);"
     @"    if (!entry) return;"
     @"    pending.delete(id);"
     @"    entry.resolve(value);"
-    @"  };"
-    @"  window.__pkReject = function(id, message) {"
+    @"  });"
+    @"  defineImmutable('__pkReject', function(id, message) {"
     @"    const entry = pending.get(id);"
     @"    if (!entry) return;"
     @"    pending.delete(id);"
     @"    entry.reject(new Error(message || 'bridge error'));"
-    @"  };"
-    @"  window.pkListPorts = function(tab) { return invoke('pkListPorts', [tab]); };"
-    @"  window.pkKillPort = function(pid, tree, confirmSensitive) { return invoke('pkKillPort', [pid, tree, Boolean(confirmSensitive)]); };"
-    @"  window.pkGetSettings = function() { return invoke('pkGetSettings', []); };"
-    @"  window.pkSaveSettings = function(req) { return invoke('pkSaveSettings', [req]); };"
-    @"  window.pkGetAppInfo = function() { return invoke('pkGetAppInfo', []); };"
-    @"  window.pkOpenTUI = function() { return invoke('pkOpenTUI', []); };"
-    @"  window.pkHideWindow = function() { return invoke('pkHideWindow', []); };"
-    @"  window.pkSetPinned = function(pinned) { return invoke('pkSetPinned', [Boolean(pinned)]); };"
-    @"  window.pkSetCollapsed = function(collapsed) { return invoke('pkSetCollapsed', [Boolean(collapsed)]); };"
-    @"  window.pkStartDrag = function() { return invoke('pkStartDrag', []); };"
-    @"  window.pkOpenURL = function(url) { return invoke('pkOpenURL', [url]); };"
-    @"  window.pkOpenFolder = function(dir) { return invoke('pkOpenFolder', [dir]); };"
+    @"  });"
+    @"  defineImmutable('pkListPorts', function(tab) { return invoke('pkListPorts', [tab]); });"
+    @"  defineImmutable('pkKillPort', function(pid, tree, confirmSensitive) { return invoke('pkKillPort', [pid, tree, Boolean(confirmSensitive)]); });"
+    @"  defineImmutable('pkGetSettings', function() { return invoke('pkGetSettings', []); });"
+    @"  defineImmutable('pkSaveSettings', function(req) { return invoke('pkSaveSettings', [req]); });"
+    @"  defineImmutable('pkGetAppInfo', function() { return invoke('pkGetAppInfo', []); });"
+    @"  defineImmutable('pkOpenTUI', function() { return invoke('pkOpenTUI', []); });"
+    @"  defineImmutable('pkHideWindow', function() { return invoke('pkHideWindow', []); });"
+    @"  defineImmutable('pkSetPinned', function(pinned) { return invoke('pkSetPinned', [Boolean(pinned)]); });"
+    @"  defineImmutable('pkSetCollapsed', function(collapsed) { return invoke('pkSetCollapsed', [Boolean(collapsed)]); });"
+    @"  defineImmutable('pkStartDrag', function() { return invoke('pkStartDrag', []); });"
+    @"  defineImmutable('pkOpenURL', function(url) { return invoke('pkOpenURL', [url]); });"
+    @"  defineImmutable('pkOpenFolder', function(dir) { return invoke('pkOpenFolder', [dir]); });"
     @"})();";
 
 @interface PKPanel : NSPanel
@@ -76,7 +83,7 @@ static NSString *const kBridgeInitScript =
 }
 @end
 
-@interface PKHostObj : NSObject <NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
+@interface PKHostObj : NSObject <NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, strong) PKPanel *panel;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSStatusItem *statusItem;
@@ -87,6 +94,7 @@ static NSString *const kBridgeInitScript =
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL collapsed;
 @property (nonatomic, assign) BOOL userMoved;
+@property (nonatomic, assign) BOOL initialLoadDone;
 @property (nonatomic, assign) BOOL destroyed;
 @end
 
@@ -218,6 +226,7 @@ static OSStatus pkCarbonHotKeyHandler(EventHandlerCallRef nextHandler, EventRef 
     panel.contentView = container;
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
     WKUserScript *script = [[WKUserScript alloc] initWithSource:kBridgeInitScript
                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -229,11 +238,13 @@ static OSStatus pkCarbonHotKeyHandler(EventHandlerCallRef nextHandler, EventRef 
     WKWebView *webView = [[WKWebView alloc] initWithFrame:container.bounds configuration:config];
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     webView.navigationDelegate = self;
+    webView.UIDelegate = self;
     @try {
         [webView setValue:@NO forKey:@"drawsBackground"];
     } @catch (NSException *ignored) {
     }
 
+    self.initialLoadDone = NO;
     [container addSubview:webView];
     [webView loadHTMLString:(html ?: @"") baseURL:nil];
 
@@ -346,6 +357,19 @@ static OSStatus pkCarbonHotKeyHandler(EventHandlerCallRef nextHandler, EventRef 
     }
 }
 
+#pragma mark - WKUIDelegate
+
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+           forNavigationAction:(WKNavigationAction *)navigationAction
+                windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView;
+    (void)configuration;
+    (void)navigationAction;
+    (void)windowFeatures;
+    return nil;
+}
+
 #pragma mark - WKNavigationDelegate
 
 - (void)webView:(WKWebView *)webView
@@ -353,11 +377,23 @@ decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
     NSURL *url = navigationAction.request.URL;
-    if (!url || [url.absoluteString isEqualToString:@"about:blank"]) {
+    BOOL isInitialAboutBlank =
+        navigationAction.targetFrame != nil &&
+        navigationAction.targetFrame.isMainFrame &&
+        navigationAction.navigationType == WKNavigationTypeOther &&
+        !self.initialLoadDone &&
+        (!url || [url.absoluteString isEqualToString:@"about:blank"]);
+    if (isInitialAboutBlank) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;
     }
     decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    self.initialLoadDone = YES;
 }
 
 #pragma mark - WKScriptMessageHandler
@@ -365,6 +401,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
+    if (!message.frameInfo.isMainFrame) return;
     if (![message.name isEqualToString:@"portkill"]) return;
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
 
@@ -373,21 +410,41 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSString *method = dict[@"method"];
     id args = dict[@"args"];
 
-    if (![reqIDNum isKindOfClass:[NSNumber class]] || ![method isKindOfClass:[NSString class]]) {
+    if (![reqIDNum isKindOfClass:[NSNumber class]] ||
+        CFGetTypeID((__bridge CFTypeRef)reqIDNum) == CFBooleanGetTypeID()) {
+        return;
+    }
+    if (![method isKindOfClass:[NSString class]] || method.length == 0 || method.length > 64) {
+        return;
+    }
+    if (args != nil && ![args isKindOfClass:[NSArray class]]) {
         return;
     }
 
     NSString *argsJSON = @"[]";
-    if (args && [NSJSONSerialization isValidJSONObject:args]) {
+    if (args != nil) {
+        if (![NSJSONSerialization isValidJSONObject:args]) {
+            return;
+        }
         NSError *err = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:args options:0 error:&err];
-        if (jsonData && !err) {
-            NSString *s = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-            if (s) argsJSON = s;
+        if (!jsonData || err || jsonData.length > 65536) {
+            return;
         }
+        NSString *s = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        if (!s) {
+            return;
+        }
+        argsJSON = s;
     }
 
-    pkGoOnJSMessage([reqIDNum longLongValue], (char *)[method UTF8String], (char *)[argsJSON UTF8String]);
+    const char *methodUTF8 = [method UTF8String];
+    const char *argsUTF8 = [argsJSON UTF8String];
+    if (!methodUTF8 || !argsUTF8) {
+        return;
+    }
+
+    pkGoOnJSMessage([reqIDNum longLongValue], (char *)methodUTF8, (char *)argsUTF8);
 }
 
 @end
@@ -434,7 +491,10 @@ void pk_host_quit(PKHost *host) {
     PKHostObj *obj = (__bridge PKHostObj *)host;
     runOnMainAsync(^{
         obj.destroyed = YES;
-        pk_host_unregister_hotkey(host);
+        if (obj.hotKeyRef != NULL) {
+            UnregisterEventHotKey(obj.hotKeyRef);
+            obj.hotKeyRef = NULL;
+        }
         if (obj.panel) {
             [obj.panel orderOut:nil];
         }
@@ -463,27 +523,36 @@ void pk_host_destroy(PKHost *host) {
     if (!host) return;
     PKHostObj *obj = (__bridge_transfer PKHostObj *)host;
     obj.destroyed = YES;
-    if (obj.hotKeyRef) {
-        UnregisterEventHotKey(obj.hotKeyRef);
-        obj.hotKeyRef = NULL;
-    }
-    if (obj.hotKeyHandlerRef) {
-        RemoveEventHandler(obj.hotKeyHandlerRef);
-        obj.hotKeyHandlerRef = NULL;
-    }
-    if (obj.webView) {
-        [obj.webView.configuration.userContentController removeScriptMessageHandlerForName:@"portkill"];
-        obj.webView.navigationDelegate = nil;
-        obj.webView = nil;
-    }
-    if (obj.panel) {
-        obj.panel.delegate = nil;
-        [obj.panel close];
-        obj.panel = nil;
-    }
-    if (obj.statusItem) {
-        [[NSStatusBar systemStatusBar] removeStatusItem:obj.statusItem];
-        obj.statusItem = nil;
+    dispatch_block_t cleanup = ^{
+        obj.destroyed = YES;
+        if (obj.hotKeyRef != NULL) {
+            UnregisterEventHotKey(obj.hotKeyRef);
+            obj.hotKeyRef = NULL;
+        }
+        if (obj.hotKeyHandlerRef != NULL) {
+            RemoveEventHandler(obj.hotKeyHandlerRef);
+            obj.hotKeyHandlerRef = NULL;
+        }
+        if (obj.webView) {
+            [obj.webView.configuration.userContentController removeScriptMessageHandlerForName:@"portkill"];
+            obj.webView.navigationDelegate = nil;
+            obj.webView.UIDelegate = nil;
+            obj.webView = nil;
+        }
+        if (obj.panel) {
+            obj.panel.delegate = nil;
+            [obj.panel close];
+            obj.panel = nil;
+        }
+        if (obj.statusItem) {
+            [[NSStatusBar systemStatusBar] removeStatusItem:obj.statusItem];
+            obj.statusItem = nil;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        cleanup();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanup);
     }
 }
 

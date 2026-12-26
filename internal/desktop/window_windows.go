@@ -184,12 +184,75 @@ func showPopoverMsg() uintptr {
 	return showPopoverMsgID
 }
 
+const webView2SecurityInitScript = `(function() {
+  var bindings = [
+    "pkListPorts",
+    "pkKillPort",
+    "pkGetSettings",
+    "pkSaveSettings",
+    "pkGetAppInfo",
+    "pkOpenTUI",
+    "pkHideWindow",
+    "pkSetPinned",
+    "pkSetCollapsed",
+    "pkStartDrag",
+    "pkOpenURL",
+    "pkOpenFolder"
+  ];
+  if (window !== window.top || location.href !== "about:blank") {
+    for (var i = 0; i < bindings.length; i++) {
+      try { delete window[bindings[i]]; } catch (_) {}
+    }
+    try { delete window._rpc; } catch (_) {}
+    try { delete window.external; } catch (_) {}
+    try { window.stop(); } catch (_) {}
+    return;
+  }
+  try {
+    Object.defineProperty(window, "open", {
+      value: function() { return null; },
+      writable: false,
+      configurable: false
+    });
+  } catch (_) {}
+  var blockEvent = function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  document.addEventListener("dragover", blockEvent, true);
+  document.addEventListener("drop", blockEvent, true);
+  document.addEventListener("click", function(e) {
+    var target = e.target;
+    while (target && target !== document) {
+      if (target.tagName && target.tagName.toLowerCase() === "a" && target.hasAttribute("href")) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      target = target.parentNode;
+    }
+  }, true);
+  for (var j = 0; j < bindings.length; j++) {
+    var name = bindings[j];
+    if (Object.prototype.hasOwnProperty.call(window, name)) {
+      try {
+        Object.defineProperty(window, name, {
+          value: window[name],
+          writable: false,
+          configurable: false
+        });
+      } catch (_) {}
+    }
+  }
+})();`
+
 // Popover hosts the frameless WebView2 UI positioned near the Windows system tray.
 type Popover struct {
-	w           webview2.WebView
-	hwnd        windows.HWND
-	uiThreadID  uint32
-	origWndProc uintptr
+	w            webview2.WebView
+	hwnd         windows.HWND
+	uiThreadID   uint32
+	origWndProc  uintptr
+	tempCacheDir string
 
 	closed      atomic.Bool
 	closedOnce  sync.Once
@@ -223,14 +286,28 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 		return nil, errors.New("bridge cannot be nil")
 	}
 
+	var cacheDir string
+	var tempCacheDir string
 	cacheBase, err := os.UserCacheDir()
 	if err != nil {
-		cacheBase = os.TempDir()
+		tempDir, mkErr := os.MkdirTemp("", "portkill-webview2-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create temp webview2 cache directory: %w", mkErr)
+		}
+		cacheDir = tempDir
+		tempCacheDir = tempDir
+	} else {
+		cacheDir = filepath.Join(cacheBase, "portkill", "webview2")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create webview2 cache directory: %w", err)
+		}
 	}
-	cacheDir := filepath.Join(cacheBase, "portkill", "webview2")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create webview2 cache directory: %w", err)
-	}
+	cleanupTempCache := tempCacheDir != ""
+	defer func() {
+		if cleanupTempCache {
+			_ = os.RemoveAll(tempCacheDir)
+		}
+	}()
 
 	uiThreadID := windows.GetCurrentThreadId()
 
@@ -264,6 +341,7 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 
 	hwnd := windows.HWND(uintptr(w.Window()))
 	if hwnd == 0 {
+		w.Destroy()
 		return nil, errors.New("WebView2 returned null window handle")
 	}
 
@@ -277,10 +355,11 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 	PositionNearTray(hwnd)
 
 	p := &Popover{
-		w:          w,
-		hwnd:       hwnd,
-		uiThreadID: uiThreadID,
-		closedCh:   make(chan struct{}),
+		w:            w,
+		hwnd:         hwnd,
+		uiThreadID:   uiThreadID,
+		tempCacheDir: tempCacheDir,
+		closedCh:     make(chan struct{}),
 	}
 
 	registerPopover(hwnd, p)
@@ -293,11 +372,12 @@ func NewPopover(b *bridge.Bridge) (*Popover, error) {
 		}
 		unregisterPopover(hwnd)
 		w.Destroy()
-		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return nil, err
 	}
 
+	w.Init(webView2SecurityInitScript)
 	w.SetHtml(frontend.IndexHTML)
+	cleanupTempCache = false
 	return p, nil
 }
 
@@ -342,6 +422,9 @@ func (p *Popover) Destroy() {
 	p.destroyOnce.Do(func() {
 		if p.w != nil {
 			p.w.Destroy()
+		}
+		if p.tempCacheDir != "" {
+			_ = os.RemoveAll(p.tempCacheDir)
 		}
 	})
 }
@@ -448,6 +531,9 @@ func (p *Popover) Quit() {
 		p.destroyOnce.Do(func() {
 			if p.w != nil {
 				p.w.Destroy()
+			}
+			if p.tempCacheDir != "" {
+				_ = os.RemoveAll(p.tempCacheDir)
 			}
 		})
 	})

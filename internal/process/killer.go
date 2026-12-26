@@ -86,11 +86,11 @@ func (k *OSKiller) KillWithOptions(ctx context.Context, pid int32, opts KillOpti
 	}
 
 	if opts.Mode == ModeTree {
-		count, err := killTree(ctx, pid)
+		count, err := killTreeWithExpected(ctx, pid, opts.ExpectedCreateTime)
 		return KillResult{PID: pid, KilledCount: count, Err: normalizeKillErr(err)}
 	}
 
-	err := killSingle(ctx, pid, opts.Mode == ModeForce)
+	err := killSinglePlatform(ctx, pid, opts.Mode == ModeForce, opts.ExpectedCreateTime)
 	if err != nil {
 		return KillResult{PID: pid, Err: normalizeKillErr(err)}
 	}
@@ -135,52 +135,11 @@ func queryFreshCreateTime(ctx context.Context, pid int32) (int64, error) {
 }
 
 func killSingle(ctx context.Context, pid int32, force bool) error {
-	p, err := goprocess.NewProcessWithContext(ctx, pid)
-	if err != nil {
-		return err
-	}
-
-	if force || runtime.GOOS == "windows" {
-		if err := p.KillWithContext(ctx); err != nil {
-			// Fallback to stdlib os.FindProcess if gopsutil returns an error.
-			if proc, findErr := os.FindProcess(int(pid)); findErr == nil {
-				return proc.Kill()
-			}
-			return err
-		}
-		return nil
-	}
-
-	// Unix graceful path: SIGTERM, wait briefly, escalate to SIGKILL if stuck.
-	if err := p.TerminateWithContext(ctx); err != nil {
-		return err
-	}
-
-	deadline := time.Now().Add(600 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		running, runErr := p.IsRunningWithContext(ctx)
-		if runErr != nil || !running {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(60 * time.Millisecond):
-		}
-	}
-
-	if err := p.KillWithContext(ctx); err != nil && !isProcessNotFoundErr(err) {
-		return err
-	}
-	return nil
+	return killSinglePlatform(ctx, pid, force, 0)
 }
 
 func terminateSignalOnly(ctx context.Context, pid int32) error {
-	p, err := goprocess.NewProcessWithContext(ctx, pid)
-	if err != nil {
-		return err
-	}
-	return p.TerminateWithContext(ctx)
+	return terminateSignalPlatform(ctx, pid, 0)
 }
 
 func isPIDRunning(ctx context.Context, pid int32) (bool, error) {
@@ -194,10 +153,17 @@ func isPIDRunning(ctx context.Context, pid int32) (bool, error) {
 	return p.IsRunningWithContext(ctx)
 }
 
+type procTarget struct {
+	pid        int32
+	createTime int64
+}
+
 type treeKillOps struct {
 	goos        string
 	graceWindow time.Duration
 	collectFn   func(context.Context, int32) []int32
+	targets     []procTarget
+	verifyCTFn  func(context.Context, int32, int64) error
 	safetyFn    func(context.Context, int32) bool
 	termFn      func(context.Context, int32) error
 	runningFn   func(context.Context, int32) (bool, error)
@@ -209,17 +175,42 @@ func defaultTreeKillOps() treeKillOps {
 		goos:        runtime.GOOS,
 		graceWindow: treeGraceWindow,
 		collectFn:   collectPostOrderPIDs,
+		verifyCTFn:  verifyProcessCreateTime,
 		safetyFn:    isProtectedDescendant,
-		termFn:      terminateSignalOnly,
-		runningFn:   isPIDRunning,
+		termFn: func(ctx context.Context, pid int32) error {
+			return terminateSignalPlatform(ctx, pid, 0)
+		},
+		runningFn: isPIDRunning,
 		forceFn: func(ctx context.Context, pid int32) error {
-			return killSingle(ctx, pid, true)
+			return killSinglePlatform(ctx, pid, true, 0)
 		},
 	}
 }
 
 func killTree(ctx context.Context, rootPID int32) (int, error) {
-	return killTreeWithOps(ctx, rootPID, defaultTreeKillOps())
+	return killTreeWithExpected(ctx, rootPID, 0)
+}
+
+func killTreeWithExpected(ctx context.Context, rootPID int32, expectedCT int64) (int, error) {
+	targets := collectPostOrderTargets(ctx, rootPID, expectedCT)
+	if len(targets) == 0 {
+		targets = []procTarget{{pid: rootPID, createTime: expectedCT}}
+	}
+
+	ctByPID := make(map[int32]int64, len(targets))
+	for _, t := range targets {
+		ctByPID[t.pid] = t.createTime
+	}
+
+	ops := defaultTreeKillOps()
+	ops.targets = targets
+	ops.termFn = func(ctx context.Context, pid int32) error {
+		return terminateSignalPlatform(ctx, pid, ctByPID[pid])
+	}
+	ops.forceFn = func(ctx context.Context, pid int32) error {
+		return killSinglePlatform(ctx, pid, true, ctByPID[pid])
+	}
+	return killTreeWithOps(ctx, rootPID, ops)
 }
 
 func killTreeWith(
@@ -240,33 +231,50 @@ func killTreeWith(
 }
 
 func killTreeWithOps(ctx context.Context, rootPID int32, ops treeKillOps) (int, error) {
-	order := ops.collectFn(ctx, rootPID)
-	if len(order) == 0 {
-		order = []int32{rootPID}
+	targets := ops.targets
+	if len(targets) == 0 && ops.collectFn != nil {
+		pids := ops.collectFn(ctx, rootPID)
+		if len(pids) > 0 {
+			targets = make([]procTarget, len(pids))
+			for i, pid := range pids {
+				targets[i] = procTarget{pid: pid}
+			}
+		}
+	}
+	if len(targets) == 0 {
+		targets = []procTarget{{pid: rootPID}}
 	}
 
 	if ops.goos == "windows" || ops.termFn == nil {
-		return killTreeDirect(ctx, rootPID, order, ops)
+		return killTreeDirect(ctx, rootPID, targets, ops)
 	}
-	return killTreeGracefulThenForce(ctx, rootPID, order, ops)
+	return killTreeGracefulThenForce(ctx, rootPID, targets, ops)
 }
 
-func killTreeDirect(ctx context.Context, rootPID int32, order []int32, ops treeKillOps) (int, error) {
+func killTreeDirect(ctx context.Context, rootPID int32, targets []procTarget, ops treeKillOps) (int, error) {
 	killed := 0
 	var rootErr error
 
-	for _, pid := range order {
+	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
 			return killed, err
 		}
-		if pid <= 0 || int(pid) == os.Getpid() {
+		if t.pid <= 0 || int(t.pid) == os.Getpid() {
 			continue
 		}
-		if pid != rootPID && ops.safetyFn != nil && ops.safetyFn(ctx, pid) {
+		if t.pid != rootPID && ops.safetyFn != nil && ops.safetyFn(ctx, t.pid) {
 			continue
 		}
-		if err := ops.forceFn(ctx, pid); err != nil {
-			if pid == rootPID && !isProcessNotFoundErr(err) {
+		if t.createTime > 0 && ops.verifyCTFn != nil {
+			if err := ops.verifyCTFn(ctx, t.pid, t.createTime); err != nil {
+				if t.pid == rootPID && !isProcessNotFoundErr(err) {
+					rootErr = err
+				}
+				continue
+			}
+		}
+		if err := ops.forceFn(ctx, t.pid); err != nil {
+			if t.pid == rootPID && !isProcessNotFoundErr(err) {
 				rootErr = err
 			}
 			continue
@@ -280,31 +288,42 @@ func killTreeDirect(ctx context.Context, rootPID int32, order []int32, ops treeK
 	return killed, rootErr
 }
 
-func killTreeGracefulThenForce(ctx context.Context, rootPID int32, order []int32, ops treeKillOps) (int, error) {
+func killTreeGracefulThenForce(ctx context.Context, rootPID int32, targets []procTarget, ops treeKillOps) (int, error) {
 	killed := 0
 	var rootErr error
-	var survivors []int32
+	var survivors []procTarget
 
-	for _, pid := range order {
+	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
 			return killed, err
 		}
-		if pid <= 0 || int(pid) == os.Getpid() {
+		if t.pid <= 0 || int(t.pid) == os.Getpid() {
 			continue
 		}
-		if pid != rootPID && ops.safetyFn != nil && ops.safetyFn(ctx, pid) {
+		if t.pid != rootPID && ops.safetyFn != nil && ops.safetyFn(ctx, t.pid) {
 			continue
 		}
-		if err := ops.termFn(ctx, pid); err != nil {
+		if t.createTime > 0 && ops.verifyCTFn != nil {
+			if err := ops.verifyCTFn(ctx, t.pid, t.createTime); err != nil {
+				if isProcessNotFoundErr(err) {
+					continue
+				}
+				if t.pid == rootPID {
+					rootErr = err
+				}
+				continue
+			}
+		}
+		if err := ops.termFn(ctx, t.pid); err != nil {
 			if isProcessNotFoundErr(err) {
 				continue
 			}
-			if pid == rootPID {
+			if t.pid == rootPID {
 				rootErr = err
 			}
 			continue
 		}
-		survivors = append(survivors, pid)
+		survivors = append(survivors, t)
 	}
 
 	if len(survivors) == 0 {
@@ -317,14 +336,21 @@ func killTreeGracefulThenForce(ctx context.Context, rootPID int32, order []int32
 	if ops.graceWindow > 0 && ops.runningFn != nil {
 		deadline := time.Now().Add(ops.graceWindow)
 		for len(survivors) > 0 && time.Now().Before(deadline) {
-			var stillRunning []int32
-			for _, pid := range survivors {
-				running, runErr := ops.runningFn(ctx, pid)
+			var stillRunning []procTarget
+			for _, t := range survivors {
+				running, runErr := ops.runningFn(ctx, t.pid)
 				if runErr != nil || !running {
 					killed++
 					continue
 				}
-				stillRunning = append(stillRunning, pid)
+				if t.createTime > 0 && ops.verifyCTFn != nil {
+					if err := ops.verifyCTFn(ctx, t.pid, t.createTime); err != nil {
+						// Process exited or PID was reused/unverifiable; stop escalating.
+						killed++
+						continue
+					}
+				}
+				stillRunning = append(stillRunning, t)
 			}
 			survivors = stillRunning
 			if len(survivors) == 0 {
@@ -338,16 +364,29 @@ func killTreeGracefulThenForce(ctx context.Context, rootPID int32, order []int32
 		}
 	}
 
-	for _, pid := range survivors {
+	for _, t := range survivors {
 		if err := ctx.Err(); err != nil {
 			return killed, err
 		}
-		if err := ops.forceFn(ctx, pid); err != nil {
+		if t.pid != rootPID && ops.safetyFn != nil && ops.safetyFn(ctx, t.pid) {
+			continue
+		}
+		if t.createTime > 0 && ops.verifyCTFn != nil {
+			if err := ops.verifyCTFn(ctx, t.pid, t.createTime); err != nil {
+				if isProcessNotFoundErr(err) {
+					killed++
+				} else if t.pid == rootPID {
+					rootErr = err
+				}
+				continue
+			}
+		}
+		if err := ops.forceFn(ctx, t.pid); err != nil {
 			if isProcessNotFoundErr(err) {
 				killed++
 				continue
 			}
-			if pid == rootPID {
+			if t.pid == rootPID {
 				rootErr = err
 			}
 			continue
@@ -371,9 +410,14 @@ func isProtectedDescendant(ctx context.Context, pid int32) bool {
 		return sys
 	}
 	name, nameErr := p.NameWithContext(ctx)
-	_, cmdErr := p.CmdlineWithContext(ctx)
-	accessDenied := isProcessAccessDeniedErr(nameErr) || isProcessAccessDeniedErr(cmdErr)
-	sys, _ := ports.AssessSafety(pid, name, accessDenied)
+	cmdline, cmdErr := p.CmdlineWithContext(ctx)
+	exe, exeErr := p.ExeWithContext(ctx)
+	accessDenied := isProcessAccessDeniedErr(nameErr) ||
+		isProcessAccessDeniedErr(cmdErr) ||
+		isProcessAccessDeniedErr(exeErr) ||
+		(nameErr != nil && (cmdErr != nil || (cmdline == "" && exe == ""))) ||
+		(name == "" && cmdErr != nil && exeErr != nil)
+	sys, _ := ports.AssessSafetyWithExe(pid, name, exe, accessDenied)
 	return sys
 }
 
@@ -381,7 +425,7 @@ func isProcessAccessDeniedErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
+	if isOSPermissionErr(err) || os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -394,7 +438,7 @@ func isProcessNotFoundErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, os.ErrProcessDone) || errors.Is(err, goprocess.ErrorProcessNotRunning) {
+	if isOSNotFoundErr(err) || errors.Is(err, os.ErrProcessDone) || errors.Is(err, goprocess.ErrorProcessNotRunning) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -408,6 +452,15 @@ func isProcessNotFoundErr(err error) bool {
 // collectPostOrderPIDs returns descendants before their parents so child processes
 // do not get orphaned when the parent exits, filtering out PID-reused ancestors/siblings.
 func collectPostOrderPIDs(ctx context.Context, rootPID int32) []int32 {
+	targets := collectPostOrderTargets(ctx, rootPID, 0)
+	pids := make([]int32, len(targets))
+	for i, t := range targets {
+		pids[i] = t.pid
+	}
+	return pids
+}
+
+func collectPostOrderTargets(ctx context.Context, rootPID int32, expectedRootCT int64) []procTarget {
 	procCache := make(map[int32]*goprocess.Process)
 	listPPIDs := func(ctx context.Context) (map[int32][]int32, error) {
 		all, err := goprocess.ProcessesWithContext(ctx)
@@ -437,7 +490,7 @@ func collectPostOrderPIDs(ctx context.Context, rootPID int32) []int32 {
 		}
 		return queryFreshCreateTime(ctx, pid)
 	}
-	return collectPostOrderPIDsWith(ctx, rootPID, listPPIDs, getCT)
+	return collectPostOrderTargetsWith(ctx, rootPID, expectedRootCT, listPPIDs, getCT)
 }
 
 func collectPostOrderPIDsWith(
@@ -446,6 +499,24 @@ func collectPostOrderPIDsWith(
 	listPPIDs func(context.Context) (map[int32][]int32, error),
 	getCreateTime func(context.Context, int32) (int64, error),
 ) []int32 {
+	targets := collectPostOrderTargetsWith(ctx, rootPID, 0, listPPIDs, getCreateTime)
+	if len(targets) == 0 {
+		return nil
+	}
+	pids := make([]int32, len(targets))
+	for i, t := range targets {
+		pids[i] = t.pid
+	}
+	return pids
+}
+
+func collectPostOrderTargetsWith(
+	ctx context.Context,
+	rootPID int32,
+	expectedRootCT int64,
+	listPPIDs func(context.Context) (map[int32][]int32, error),
+	getCreateTime func(context.Context, int32) (int64, error),
+) []procTarget {
 	if rootPID <= 0 {
 		return nil
 	}
@@ -453,19 +524,23 @@ func collectPostOrderPIDsWith(
 	rootCT, err := getCreateTime(ctx, rootPID)
 	if err != nil || rootCT <= 0 {
 		// Fail closed on tree traversal when root creation time cannot be confirmed.
-		return []int32{rootPID}
+		return []procTarget{{pid: rootPID, createTime: expectedRootCT}}
+	}
+	if expectedRootCT > 0 && rootCT != expectedRootCT {
+		// Root identity mismatch; do not traverse descendants.
+		return []procTarget{{pid: rootPID, createTime: expectedRootCT}}
 	}
 
 	childrenMap, err := listPPIDs(ctx)
 	if err != nil {
-		return []int32{rootPID}
+		return []procTarget{{pid: rootPID, createTime: rootCT}}
 	}
 
 	visited := make(map[int32]bool)
-	var postOrder []int32
+	var postOrder []procTarget
 
-	var walk func(pid int32)
-	walk = func(pid int32) {
+	var walk func(pid int32, parentCT int64)
+	walk = func(pid int32, parentCT int64) {
 		if visited[pid] {
 			return
 		}
@@ -478,22 +553,29 @@ func collectPostOrderPIDsWith(
 				continue
 			}
 			childCT, ctErr := getCreateTime(ctx, child)
-			if ctErr != nil || childCT <= 0 || childCT+1000 < rootCT {
+			if ctErr != nil || childCT <= 0 || childCT+1000 < rootCT || childCT+1000 < parentCT {
 				// Reject unverified or older processes that likely inherited a recycled PID.
 				continue
 			}
-			walk(child)
+			walk(child, childCT)
 		}
-		postOrder = append(postOrder, pid)
+		postOrder = append(postOrder, procTarget{pid: pid, createTime: parentCT})
 	}
 
-	walk(rootPID)
+	walk(rootPID, rootCT)
 	return postOrder
 }
 
 func normalizeKillErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if isOSPermissionErr(err) {
+		hint := "sudo"
+		if runtime.GOOS == "windows" {
+			hint = "Run as Administrator"
+		}
+		return fmt.Errorf("permission denied (%s)", hint)
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "access is denied") || strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "permission denied") {

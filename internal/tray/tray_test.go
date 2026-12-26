@@ -146,6 +146,27 @@ func TestValidateICOHeader_Errors(t *testing.T) {
 			t.Fatal("expected error when directory entry exceeds buffer, got nil")
 		}
 	})
+
+	t.Run("uint32 offset plus size overflow rejected", func(t *testing.T) {
+		bad := append([]byte(nil), valid...)
+		binary.LittleEndian.PutUint32(bad[14:18], 0xFFFF_FFF0)
+		binary.LittleEndian.PutUint32(bad[18:22], 0x0000_0020)
+		if err := ValidateICOHeader(bad); err == nil {
+			t.Fatal("expected error when offset+resSize overflows uint32, got nil")
+		}
+	})
+}
+
+func TestGeneratePNGSize_CapsLargeInput(t *testing.T) {
+	data := GeneratePNGSize(99999)
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("png.Decode failed: %v", err)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() != maxPNGSize || bounds.Dy() != maxPNGSize {
+		t.Fatalf("GeneratePNGSize(99999) dimensions = %dx%d, want %dx%d", bounds.Dx(), bounds.Dy(), maxPNGSize, maxPNGSize)
+	}
 }
 
 func TestTray_SafeCallsBeforeStart(t *testing.T) {

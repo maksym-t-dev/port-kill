@@ -473,3 +473,69 @@ func writeTestFile(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+func TestCheckRepoFilesRejectsEmailInPrivacyPaths(t *testing.T) {
+	tmpRoot := t.TempDir()
+	writeTestFile(t, filepath.Join(tmpRoot, "LICENSE"), "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "NOTICE"), "PortKill\nLicense: GPL-3.0-only\nRepository: https://github.com/maksym-t-dev/port-kill\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "CONTRIBUTING.md"), "All contributions are licensed under GPL-3.0-only.\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "README.md"), "# PortKill\nContact: "+"sec"+"@"+"example.com"+"\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "internal", "buildinfo", "buildinfo.go"), "// SPDX-License-Identifier: GPL-3.0-only\npackage buildinfo\n")
+	writeTestFile(t, filepath.Join(tmpRoot, "frontend", "package.json"), `{"license":"GPL-3.0-only"}`)
+
+	err := checkRepoFiles(tmpRoot)
+	if err == nil {
+		t.Fatal("expected checkRepoFiles to reject email in README.md")
+	}
+	if !strings.Contains(err.Error(), "privacy violation") || !strings.Contains(err.Error(), "README.md") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestPathTraversalRejections(t *testing.T) {
+	t.Run("ensureWithinDir rejects escape", func(t *testing.T) {
+		base := t.TempDir()
+		outside := filepath.Join(base, "..", "escape")
+		if _, err := ensureWithinDir(base, outside); err == nil {
+			t.Fatalf("expected ensureWithinDir(%q, %q) to fail", base, outside)
+		}
+		if _, err := ensureWithinDir(base, filepath.Join(base, "sub", "..", "..", "escape")); err == nil {
+			t.Fatal("expected ensureWithinDir to reject nested traversal")
+		}
+		inside := filepath.Join(base, "pkg")
+		if got, err := ensureWithinDir(base, inside); err != nil || got != filepath.Clean(inside) {
+			t.Fatalf("expected valid path accepted, got=(%q, %v)", got, err)
+		}
+	})
+
+	t.Run("checkGoModules rejects traversal module path", func(t *testing.T) {
+		repo := t.TempDir()
+		cache := t.TempDir()
+		t.Setenv("GOMODCACHE", cache)
+		writeTestFile(t, filepath.Join(repo, "go.mod"), "module example.com/app\n\ngo 1.26.0\n\nrequire ../../outside v1.0.0\n")
+		if _, err := checkGoModules(repo); err == nil {
+			t.Fatal("expected checkGoModules to reject traversal module path")
+		}
+	})
+
+	t.Run("checkFrontendRuntime rejects traversal and backslash keys", func(t *testing.T) {
+		for _, badKey := range []string{
+			"node_modules/../../outside",
+			`node_modules\react`,
+		} {
+			repo := t.TempDir()
+			writeTestFile(t, filepath.Join(repo, "frontend", "package-lock.json"), `{
+  "packages": {
+    "`+strings.ReplaceAll(badKey, `\`, `\\`)+`": {
+      "version": "1.0.0",
+      "license": "MIT",
+      "dev": false
+    }
+  }
+}`)
+			if _, err := checkFrontendRuntime(repo, false); err == nil {
+				t.Fatalf("expected checkFrontendRuntime to reject key %q", badKey)
+			}
+		}
+	})
+}

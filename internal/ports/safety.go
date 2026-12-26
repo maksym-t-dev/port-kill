@@ -6,6 +6,7 @@ package ports
 
 import (
 	"os"
+	"path"
 	"runtime"
 	"strings"
 )
@@ -41,7 +42,15 @@ var windowsCoreProcesses = map[string]string{
 	"spoolsv.exe":               "Windows Print Spooler",
 	"wudfhost.exe":              "Windows Driver Foundation",
 	"msmpeng.exe":               "Windows Defender Antimalware",
+	"nissrv.exe":                "Windows Defender Network Inspection",
+	"mpdefendercoreservice.exe": "Windows Defender Core Service",
 	"securityhealthservice.exe": "Windows Security Health",
+	"sgrmbroker.exe":            "Windows System Guard Runtime Monitor",
+	"trustedinstaller.exe":      "Windows Modules Installer",
+	"tiworker.exe":              "Windows Modules Installer Worker",
+	"wslservice.exe":            "WSL Service",
+	"vmcompute.exe":             "Hyper-V Host Compute Service",
+	"vmwp.exe":                  "Hyper-V Virtual Machine Worker",
 	"dashost.exe":               "Windows Device Association Host",
 }
 
@@ -102,6 +111,14 @@ var unixCoreProcesses = map[string]string{
 	"systemd-udevd":           "Systemd Device Manager",
 	"systemd-resolved":        "Systemd DNS Resolver",
 	"systemd-logind":          "Systemd Login Manager",
+	"systemd-networkd":        "Systemd Network Manager",
+	"tccd":                    "macOS Transparency, Consent, and Control",
+	"syspolicyd":              "macOS System Policy Daemon",
+	"amfid":                   "macOS Apple Mobile File Integrity",
+	"endpointsecurityd":       "macOS Endpoint Security Daemon",
+	"sandboxd":                "macOS Sandbox Daemon",
+	"kthreadd":                "Linux Kernel Thread Daemon",
+	"polkitd":                 "PolicyKit Authorization Daemon",
 	"networkmanager":          "NetworkManager",
 	"containerd":              "Container Runtime Daemon",
 	"xorg":                    "X.Org Display Server",
@@ -176,13 +193,16 @@ func assessSafetyForOS(goos string, pid int32, procName, exePath string, accessD
 }
 
 func assessDarwinSystemPath(exePath string) (string, bool) {
-	p := strings.TrimSpace(exePath)
-	if p == "" {
+	trimmed := strings.TrimSpace(exePath)
+	if trimmed == "" {
 		return "", false
 	}
+	p := strings.ToLower(path.Clean(trimmed))
 	switch {
-	case strings.HasPrefix(p, "/System/Library/"),
-		strings.HasPrefix(p, "/System/Volumes/Preboot/Cryptexes/OS/System/Library/"):
+	case strings.HasPrefix(p, "/system/library/"),
+		strings.HasPrefix(p, "/system/volumes/preboot/cryptexes/os/system/library/"),
+		strings.HasPrefix(p, "/system/applications/"),
+		strings.HasPrefix(p, "/system/cryptexes/"):
 		return "macOS System Service", true
 	case strings.HasPrefix(p, "/usr/libexec/"):
 		return "macOS System Daemon", true

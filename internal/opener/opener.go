@@ -87,6 +87,7 @@ func ValidateHTTPURL(rawURL string) (string, error) {
 	}
 
 	parsed.Scheme = scheme
+	parsed.Host = strings.ToLower(parsed.Host)
 	return parsed.String(), nil
 }
 
@@ -125,6 +126,16 @@ func ValidateFolder(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("folder not accessible: %w", err)
 	}
+	resolved = filepath.Clean(resolved)
+	if hasControlChars(resolved) {
+		return "", errors.New("folder path contains invalid control characters")
+	}
+	if strings.HasPrefix(resolved, "-") {
+		return "", errors.New("folder path must not start with '-'")
+	}
+	if !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("folder path must be absolute: %s", resolved)
+	}
 	if isUNCPath(resolved) {
 		return "", errors.New("UNC and network folder paths are not allowed")
 	}
@@ -139,7 +150,7 @@ func ValidateFolder(dir string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("path is not a directory: %s", clean)
 	}
-	return clean, nil
+	return resolved, nil
 }
 
 // OpenURL opens a validated http/https URL in the OS default browser without shell invocation.
@@ -172,8 +183,8 @@ func normalizeHost(localAddr string) string {
 		unbracketed = unbracketed[:idx]
 	}
 
-	switch unbracketed {
-	case "", "0.0.0.0", "::", "::1", "127.0.0.1", "localhost":
+	switch strings.ToLower(unbracketed) {
+	case "", "*", "0.0.0.0", "::", "::1", "127.0.0.1", "localhost":
 		return "localhost"
 	}
 
@@ -181,20 +192,20 @@ func normalizeHost(localAddr string) string {
 		return ""
 	}
 
-	if ip := net.ParseIP(unbracketed); ip != nil {
-		if ip.IsUnspecified() || ip.IsLoopback() {
+	ip := net.ParseIP(unbracketed)
+	if ip == nil {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4.IsUnspecified() || ip4.IsLoopback() {
 			return "localhost"
 		}
-		if ip.To4() == nil {
-			return "[" + ip.String() + "]"
-		}
-		return ip.String()
+		return ip4.String()
 	}
-
-	if strings.Contains(unbracketed, ":") {
-		return "[" + unbracketed + "]"
+	if ip.IsUnspecified() || ip.IsLoopback() {
+		return "localhost"
 	}
-	return unbracketed
+	return "[" + ip.String() + "]"
 }
 
 func detectScheme(port uint32, tag, procName, cmdline string) string {
@@ -222,11 +233,45 @@ func isUNCPath(p string) bool {
 	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
 }
 
+var executableBundleSuffixes = []string{
+	".app",
+	".workflow",
+	".action",
+	".scptd",
+	".pkg",
+	".mpkg",
+	".prefpane",
+	".saver",
+	".appex",
+	".xpc",
+	".kext",
+	".dext",
+	".bundle",
+	".plugin",
+	".osax",
+	".command",
+	".terminal",
+	".wdgt",
+	".rtfd",
+	".tool",
+}
+
 func isExecutableBundle(p string) bool {
-	base := strings.ToLower(filepath.Base(p))
-	return strings.HasSuffix(base, ".app") ||
-		strings.HasSuffix(base, ".workflow") ||
-		strings.HasSuffix(base, ".action")
+	segments := strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	for _, seg := range segments {
+		lower := strings.ToLower(strings.TrimSpace(seg))
+		if lower == "" {
+			continue
+		}
+		for _, suffix := range executableBundleSuffixes {
+			if strings.HasSuffix(lower, suffix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasControlChars(s string) bool {
@@ -235,7 +280,10 @@ func hasControlChars(s string) bool {
 	}
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			(r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2066 && r <= 0x2069) ||
+			r == 0x200E || r == 0x200F || r == 0x061C {
 			return true
 		}
 		i += size

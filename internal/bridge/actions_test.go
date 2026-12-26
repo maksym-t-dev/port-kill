@@ -484,12 +484,13 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 		t.Fatalf("expected allowlist rejection before scan, got %+v", preResp)
 	}
 
-	// Scan dev tab: must populate allowedURLs for BOTH ports of multiPortPID AND system listening port 8080.
+	// Scan dev tab: must populate allowedURLs for BOTH ports of multiPortPID,
+	// while excluding hidden system listening port 8080.
 	if _, err := b.ListPorts("dev"); err != nil {
-		t.Fatalf("ListPorts failed: %v", err)
+		t.Fatalf("ListPorts(dev) failed: %v", err)
 	}
 
-	for _, allowed := range []string{"http://localhost:3000", "https://localhost:3443", "http://localhost:8080", buildinfo.SourceURL} {
+	for _, allowed := range []string{"http://localhost:3000", "https://localhost:3443", buildinfo.SourceURL} {
 		resp, err := b.OpenURL(allowed)
 		if err != nil {
 			t.Fatalf("OpenURL(%q) error: %v", allowed, err)
@@ -499,7 +500,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 		}
 	}
 
-	for _, blocked := range []string{"http://localhost:9999", "https://example.com", buildinfo.SourceURL + "/issues"} {
+	for _, blocked := range []string{"http://localhost:8080", "http://localhost:9999", "https://example.com", buildinfo.SourceURL + "/issues"} {
 		resp, err := b.OpenURL(blocked)
 		if err != nil {
 			t.Fatalf("OpenURL(%q) error: %v", blocked, err)
@@ -507,6 +508,18 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 		if resp.Success || resp.Error != "URL is not in the active PortKill allowlist" {
 			t.Fatalf("expected %q rejected by allowlist, got %+v", blocked, resp)
 		}
+	}
+
+	// Scan advanced tab: hidden system listening port 8080 becomes visible and allowlisted.
+	if _, err := b.ListPorts("advanced"); err != nil {
+		t.Fatalf("ListPorts(advanced) failed: %v", err)
+	}
+	sysResp, err := b.OpenURL("http://localhost:8080")
+	if err != nil {
+		t.Fatalf("OpenURL(http://localhost:8080) after advanced scan error: %v", err)
+	}
+	if !sysResp.Success {
+		t.Fatalf("expected http://localhost:8080 allowlisted after advanced scan, got %+v", sysResp)
 	}
 
 	// Rescan dropping port 3000 must revoke http://localhost:3000 from allowlist.
@@ -522,7 +535,7 @@ func TestOpenURL_AllowlistEnforcement(t *testing.T) {
 		t.Fatalf("expected stale URL rejected after rescan, got %+v", staleResp)
 	}
 
-	// Only the 5 allowed calls (1 pre-scan SourceURL + 4 post-scan) should reach the hook.
+	// Only the 5 allowed calls (1 pre-scan SourceURL + 3 dev + 1 advanced) should reach the hook.
 	if len(opened) != 5 {
 		t.Fatalf("expected 5 hook calls, got %d: %#v", len(opened), opened)
 	}
@@ -694,18 +707,35 @@ func TestOpenFolder_AllowlistEnforcement(t *testing.T) {
 	}
 
 	if _, err := b.ListPorts("dev"); err != nil {
-		t.Fatalf("ListPorts failed: %v", err)
+		t.Fatalf("ListPorts(dev) failed: %v", err)
 	}
 
-	// Both dirA (cleaned) and dirB (from non-listening entry) must be allowed.
-	for _, allowed := range []string{dirA, dirB} {
-		resp, err := b.OpenFolder(allowed)
-		if err != nil {
-			t.Fatalf("OpenFolder(%q) error: %v", allowed, err)
-		}
-		if !resp.Success {
-			t.Fatalf("expected %q to be allowlisted, got %+v", allowed, resp)
-		}
+	// Visible dirA (cleaned) must be allowed; hidden ESTABLISHED entry dirB must be rejected on dev tab.
+	respA, err := b.OpenFolder(dirA)
+	if err != nil {
+		t.Fatalf("OpenFolder(%q) error: %v", dirA, err)
+	}
+	if !respA.Success {
+		t.Fatalf("expected %q to be allowlisted after dev scan, got %+v", dirA, respA)
+	}
+	respBDev, err := b.OpenFolder(dirB)
+	if err != nil {
+		t.Fatalf("OpenFolder(%q) dev error: %v", dirB, err)
+	}
+	if respBDev.Success || respBDev.Error != "Folder is not in the active PortKill allowlist" {
+		t.Fatalf("expected hidden ESTABLISHED Cwd %q rejected after dev scan, got %+v", dirB, respBDev)
+	}
+
+	// Scan advanced tab: hidden ESTABLISHED entry dirB becomes allowlisted.
+	if _, err := b.ListPorts("advanced"); err != nil {
+		t.Fatalf("ListPorts(advanced) failed: %v", err)
+	}
+	respBAdv, err := b.OpenFolder(dirB)
+	if err != nil {
+		t.Fatalf("OpenFolder(%q) advanced error: %v", dirB, err)
+	}
+	if !respBAdv.Success {
+		t.Fatalf("expected %q to be allowlisted after advanced scan, got %+v", dirB, respBAdv)
 	}
 
 	// Existing directory not in any scanned entry's Cwd must be rejected.

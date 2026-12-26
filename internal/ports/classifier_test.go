@@ -345,3 +345,18 @@ func TestClassifyKubectlFalsePositives(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyNonDockerContainerRuntimes(t *testing.T) {
+	runtimes := []string{"orbstack", "podman", "limactl", "colima", "gvproxy", "rootlesskit"}
+	for _, proc := range runtimes {
+		t.Run(proc, func(t *testing.T) {
+			_, cat := Classify(8080, proc, proc+" start", false)
+			if cat != CategoryContainer {
+				t.Fatalf("Classify(%q) category = %q, want %q", proc, cat, CategoryContainer)
+			}
+			if !IsContainerHostName(proc) {
+				t.Fatalf("IsContainerHostName(%q) = false, want true", proc)
+			}
+		})
+	}
+}

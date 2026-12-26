@@ -68,31 +68,21 @@ func openFolderOS(cleanDir string) error {
 }
 
 func resolveExplorerPath() (string, error) {
-	var candidates []string
-	if winDir, err := windows.GetWindowsDirectory(); err == nil {
-		if trimmed := strings.TrimSpace(winDir); trimmed != "" {
-			candidates = append(candidates, trimmed)
+	winDir, err := windows.GetSystemWindowsDirectory()
+	if err != nil || strings.TrimSpace(winDir) == "" {
+		winDir, err = windows.GetWindowsDirectory()
+		if err != nil || strings.TrimSpace(winDir) == "" {
+			return "", errors.New("unable to locate Windows directory for explorer.exe")
 		}
 	}
-	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
-		candidates = append(candidates, sysRoot)
+	clean := filepath.Clean(strings.TrimSpace(winDir))
+	if !filepath.IsAbs(clean) || isUNCPath(clean) {
+		return "", errors.New("invalid Windows directory for explorer.exe")
 	}
-
-	for _, dir := range candidates {
-		clean := filepath.Clean(dir)
-		if !filepath.IsAbs(clean) {
-			continue
-		}
-		candidate := filepath.Join(clean, "explorer.exe")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate, nil
-		}
+	candidate := filepath.Join(clean, "explorer.exe")
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return "", fmt.Errorf("explorer.exe not found in %s", clean)
 	}
-	for _, dir := range candidates {
-		clean := filepath.Clean(dir)
-		if filepath.IsAbs(clean) {
-			return filepath.Join(clean, "explorer.exe"), nil
-		}
-	}
-	return "", errors.New("unable to locate Windows directory for explorer.exe")
+	return candidate, nil
 }

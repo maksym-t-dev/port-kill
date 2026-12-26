@@ -210,11 +210,13 @@ func Truncate(s string, maxWidth int) string {
 	}
 	limit := maxWidth - ellipsisW
 	var b strings.Builder
+	width := 0
 	for _, r := range trimmed {
-		candidate := b.String() + string(r)
-		if lipgloss.Width(candidate) > limit {
+		rw := lipgloss.Width(string(r))
+		if width+rw > limit {
 			break
 		}
+		width += rw
 		b.WriteRune(r)
 	}
 	return b.String() + ellipsis

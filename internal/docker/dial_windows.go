@@ -71,16 +71,16 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 		}
 
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
-			return nil, fmt.Errorf("docker pipe %s not found: %w", pipePath, err)
+			return nil, fmt.Errorf("docker pipe %q not found: %w", pipePath, err)
 		}
 
 		if !errors.Is(err, windows.ERROR_PIPE_BUSY) {
-			return nil, fmt.Errorf("open docker pipe %s: %w", pipePath, err)
+			return nil, fmt.Errorf("open docker pipe %q: %w", pipePath, err)
 		}
 
 		rem := time.Until(deadline)
 		if rem < 2*time.Millisecond {
-			return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+			return nil, fmt.Errorf("docker pipe %q busy: %w", pipePath, context.DeadlineExceeded)
 		}
 
 		waitDur := rem
@@ -99,7 +99,7 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 					return nil, err
 				}
 				if !time.Now().Before(deadline) {
-					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+					return nil, fmt.Errorf("docker pipe %q busy: %w", pipePath, context.DeadlineExceeded)
 				}
 				continue
 			}
@@ -112,7 +112,7 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 					pause = remNow
 				}
 				if pause <= 0 {
-					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+					return nil, fmt.Errorf("docker pipe %q busy: %w", pipePath, context.DeadlineExceeded)
 				}
 				timer := time.NewTimer(pause)
 				select {
@@ -122,11 +122,11 @@ func dialNamedPipe(ctx context.Context, pipePath string) (net.Conn, error) {
 				case <-timer.C:
 				}
 				if !time.Now().Before(deadline) {
-					return nil, fmt.Errorf("docker pipe %s busy: %w", pipePath, context.DeadlineExceeded)
+					return nil, fmt.Errorf("docker pipe %q busy: %w", pipePath, context.DeadlineExceeded)
 				}
 				continue
 			}
-			return nil, fmt.Errorf("wait docker pipe %s: %w", pipePath, waitErr)
+			return nil, fmt.Errorf("wait docker pipe %q: %w", pipePath, waitErr)
 		}
 	}
 }

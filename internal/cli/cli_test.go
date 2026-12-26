@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
 	"github.com/maksym-t-dev/port-kill/internal/config"
@@ -1081,4 +1082,145 @@ func TestCLIUsageDocumentsFilterSyntax(t *testing.T) {
 			t.Fatalf("expected filter syntax token %q in usage output:\n%s", token, usage)
 		}
 	}
+}
+
+type mockSafeKillCall struct {
+	pid  int32
+	opts process.KillOptions
+}
+
+type mockSafeKiller struct {
+	mockKiller
+	safeCalls []mockSafeKillCall
+}
+
+func (m *mockSafeKiller) KillWithOptions(_ context.Context, pid int32, opts process.KillOptions) process.KillResult {
+	m.safeCalls = append(m.safeCalls, mockSafeKillCall{pid: pid, opts: opts})
+	return process.KillResult{PID: pid, KilledCount: 1}
+}
+
+func TestCLIRunKill_ForwardsExpectedCreateTimeAndMergesFlags(t *testing.T) {
+	t.Run("forwards ExpectedCreateTime to SafeKiller", func(t *testing.T) {
+		entries := []ports.PortEntry{
+			{Port: 3000, Protocol: ports.ProtoTCP, PID: testutil.SafePID(101), ProcessName: "node.exe", CreateTime: 1700000123456},
+		}
+		killer := &mockSafeKiller{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  killer,
+			Config:  config.Default(),
+			Out:     &bytes.Buffer{},
+			Err:     &bytes.Buffer{},
+		}
+		if code := r.Run(context.Background(), []string{"kill", "-f", "3000"}); code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if len(killer.calls) != 0 {
+			t.Fatalf("expected KillWithOptions instead of Kill, got %+v", killer.calls)
+		}
+		if len(killer.safeCalls) != 1 || killer.safeCalls[0].opts.ExpectedCreateTime != 1700000123456 || killer.safeCalls[0].opts.Mode != process.ModeForce {
+			t.Fatalf("unexpected safeCalls: %+v", killer.safeCalls)
+		}
+	})
+
+	t.Run("OR-merges IsSystem and ContainerHost across duplicate PID entries", func(t *testing.T) {
+		dupPID := testutil.SafePID(102)
+		entries := []ports.PortEntry{
+			{Port: 3000, Protocol: ports.ProtoTCP, PID: dupPID, ProcessName: "svc", IsSystem: false, ContainerHost: false, CreateTime: 0},
+			{Port: 3000, Protocol: ports.ProtoTCP, PID: dupPID, ProcessName: "svc", IsSystem: true, SystemReason: "OS Core", ContainerHost: true, CreateTime: 1700000999000},
+		}
+		killer := &mockSafeKiller{}
+		out := &bytes.Buffer{}
+		r := &Runner{
+			Scanner: &mockScanner{entries: entries},
+			Killer:  killer,
+			Config:  config.Default(),
+			Out:     out,
+			Err:     &bytes.Buffer{},
+			In:      strings.NewReader("n\n"),
+		}
+		if code := r.Run(context.Background(), []string{"kill", "3000"}); code != 0 {
+			t.Fatalf("expected exit 0 on cancel, got %d", code)
+		}
+		if len(killer.safeCalls) != 0 {
+			t.Fatalf("expected prompt and cancel after merging IsSystem=true, got safeCalls=%+v", killer.safeCalls)
+		}
+		if !strings.Contains(out.String(), "is protected (OS Core)") {
+			t.Fatalf("expected merged system prompt, got %q", out.String())
+		}
+
+		// Also verify ContainerHost-only merge triggers Docker confirmation.
+		entries[1].IsSystem = false
+		entries[1].SystemReason = ""
+		out.Reset()
+		r.In = strings.NewReader("n\n")
+		if code := r.Run(context.Background(), []string{"kill", "3000"}); code != 0 {
+			t.Fatalf("expected exit 0 on cancel, got %d", code)
+		}
+		if len(killer.safeCalls) != 0 {
+			t.Fatalf("expected prompt and cancel after merging ContainerHost=true, got safeCalls=%+v", killer.safeCalls)
+		}
+		if !strings.Contains(out.String(), "serves Docker containers") {
+			t.Fatalf("expected merged container host prompt, got %q", out.String())
+		}
+
+		// Confirmed with -y merges CreateTime from second entry.
+		r.In = nil
+		if code := r.Run(context.Background(), []string{"kill", "-y", "3000"}); code != 0 {
+			t.Fatalf("expected exit 0 with -y, got %d", code)
+		}
+		if len(killer.safeCalls) != 1 || killer.safeCalls[0].opts.ExpectedCreateTime != 1700000999000 {
+			t.Fatalf("expected merged CreateTime=1700000999000, got %+v", killer.safeCalls)
+		}
+	})
+}
+
+func TestCLIInvalidPortSanitizesANSIAndBiDiAndWaitClampsInterval(t *testing.T) {
+	badPort := "abc\x1b[31m\x1b]0;EvilTitle\x07\u202E"
+	for _, args := range [][]string{
+		{"kill", badPort},
+		{"wait", badPort},
+	} {
+		t.Run("sanitize_invalid_port_"+args[0], func(t *testing.T) {
+			errOut := &bytes.Buffer{}
+			r := &Runner{
+				Scanner: &mockScanner{},
+				Killer:  &mockKiller{},
+				Config:  config.Default(),
+				Out:     &bytes.Buffer{},
+				Err:     errOut,
+			}
+			if code := r.Run(context.Background(), args); code != 2 {
+				t.Fatalf("%v: expected exit 2, got %d", args, code)
+			}
+			msg := errOut.String()
+			if strings.Contains(msg, "\x1b") || strings.Contains(msg, "EvilTitle") || strings.Contains(msg, "\u202E") {
+				t.Fatalf("%v: expected ANSI/OSC/BiDi stripped from error, got %q", args, msg)
+			}
+		})
+	}
+
+	t.Run("wait clamps --interval 1ns to >= 1ms", func(t *testing.T) {
+		probes := 0
+		r := &Runner{
+			Scanner: &mockScanner{},
+			Killer:  &mockKiller{},
+			Config:  config.Default(),
+			Out:     &bytes.Buffer{},
+			Err:     &bytes.Buffer{},
+			WaitProbe: func(_ context.Context, _ string, _ uint32) (bool, error) {
+				probes++
+				return false, nil
+			},
+		}
+		code := r.Run(context.Background(), []string{"wait", "--interval", "1ns", "--timeout", "15ms", "-q", "3000"})
+		if code != 124 {
+			t.Fatalf("expected timeout exit 124, got %d", code)
+		}
+		// With a 1ms minimum clamp over 15ms timeout, probes cannot spin thousands of times.
+		if probes > 20 {
+			t.Fatalf("expected --interval 1ns clamped to >= 1ms (<=20 probes in 15ms), got %d", probes)
+		}
+		_ = time.Millisecond
+	})
 }

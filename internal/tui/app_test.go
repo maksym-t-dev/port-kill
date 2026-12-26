@@ -1091,3 +1091,49 @@ func TestAppSearchHintModeWordingAndHelpOverlayPrefixes(t *testing.T) {
 		}
 	}
 }
+
+type stubSafeKillCall struct {
+	pid  int32
+	opts process.KillOptions
+}
+
+type stubSafeKiller struct {
+	stubKiller
+	safeCalls []stubSafeKillCall
+}
+
+func (k *stubSafeKiller) KillWithOptions(_ context.Context, pid int32, opts process.KillOptions) process.KillResult {
+	k.safeCalls = append(k.safeCalls, stubSafeKillCall{pid: pid, opts: opts})
+	return process.KillResult{PID: pid, KilledCount: 1}
+}
+
+func TestAppKillCmdForwardsExpectedCreateTimeAndBadgeSanitizes(t *testing.T) {
+	pid := testutil.SafePID(77)
+	killer := &stubSafeKiller{}
+	app := NewApp(&stubScanner{}, killer, config.Default(), "")
+
+	targets := []ports.PortEntry{
+		{Port: 3000, Protocol: ports.ProtoTCP, PID: pid, ProcessName: "node.exe", CreateTime: 1700000555666},
+	}
+	msg := app.killCmd(targets, process.ModeTree)()
+	if _, ok := msg.(killDoneMsg); !ok {
+		t.Fatalf("expected killDoneMsg, got %T", msg)
+	}
+	if len(killer.calls) != 0 {
+		t.Fatalf("expected KillWithOptions instead of Kill, got %+v", killer.calls)
+	}
+	if len(killer.safeCalls) != 1 ||
+		killer.safeCalls[0].pid != pid ||
+		killer.safeCalls[0].opts.Mode != process.ModeTree ||
+		killer.safeCalls[0].opts.ExpectedCreateTime != 1700000555666 {
+		t.Fatalf("unexpected safeCalls: %+v", killer.safeCalls)
+	}
+
+	badge := app.styles.CategoryBadge(ports.CategoryWeb, "Vite\x1b[31m\x1b]0;Evil\x07\u202E")
+	if strings.Contains(badge, "\x1b]0;") || strings.Contains(badge, "Evil") || strings.Contains(badge, "\u202E") {
+		t.Fatalf("CategoryBadge did not sanitize ANSI/OSC/BiDi: %q", badge)
+	}
+	if !strings.Contains(badge, "Vite") {
+		t.Fatalf("expected sanitized tag text 'Vite' in badge, got %q", badge)
+	}
+}

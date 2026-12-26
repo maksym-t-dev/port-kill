@@ -160,11 +160,16 @@ func TestValidateHTTPURL(t *testing.T) {
 		"http://localhost:99999",
 		"https://user:pass@github.com/maksym-t-dev/port-kill",
 		"https://user@github.com/maksym-t-dev/port-kill",
+		"http://localhost:3000/\u202Eevil",
+		"http://localhost:3000/\u2066evil",
 	}
 	for _, raw := range invalidCases {
 		if got, err := ValidateHTTPURL(raw); err == nil {
 			t.Errorf("ValidateHTTPURL(%q) = %q, expected error", raw, got)
 		}
+	}
+	if got, err := ValidateHTTPURL("HTTPS://LOCALHOST:8443/App"); err != nil || got != "https://localhost:8443/App" {
+		t.Errorf("ValidateHTTPURL(uppercase host) = (%q, %v), want (%q, nil)", got, err, "https://localhost:8443/App")
 	}
 }
 
@@ -257,8 +262,12 @@ func TestValidateFolder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ValidateFolder(%q) unexpected error: %v", linkDir, err)
 		}
-		if gotLink != filepath.Clean(linkDir) {
-			t.Fatalf("ValidateFolder(%q) = %q, want clean input path %q", linkDir, gotLink, filepath.Clean(linkDir))
+		resolvedTarget, err := filepath.EvalSymlinks(targetDir)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", targetDir, err)
+		}
+		if gotLink != filepath.Clean(resolvedTarget) {
+			t.Fatalf("ValidateFolder(%q) = %q, want resolved target path %q", linkDir, gotLink, filepath.Clean(resolvedTarget))
 		}
 
 		appTarget := filepath.Join(dir, "Target.app")
@@ -286,5 +295,34 @@ func TestHasControlChars(t *testing.T) {
 		if !hasControlChars(s) {
 			t.Errorf("hasControlChars(%q) = false, want true", s)
 		}
+	}
+}
+
+func TestNormalizeHostAndExecutableBundle(t *testing.T) {
+	if got := normalizeHost("evil.example.com"); got != "" {
+		t.Errorf("normalizeHost(evil.example.com) = %q, want empty", got)
+	}
+	if got := normalizeHost("internal.corp"); got != "" {
+		t.Errorf("normalizeHost(internal.corp) = %q, want empty", got)
+	}
+	if got := normalizeHost("::ffff:0.0.0.0"); got != "localhost" {
+		t.Errorf("normalizeHost(::ffff:0.0.0.0) = %q, want localhost", got)
+	}
+
+	bundlePaths := []string{
+		"/Applications/Evil.app/Contents",
+		"/Applications/Evil.app/Contents/Resources",
+		"/tmp/installer.pkg",
+		"/tmp/script.scptd",
+		"/tmp/launch.command",
+		"/tmp/plugin.bundle",
+	}
+	for _, p := range bundlePaths {
+		if !isExecutableBundle(p) {
+			t.Errorf("isExecutableBundle(%q) = false, want true", p)
+		}
+	}
+	if isExecutableBundle("/Users/dev/my-app/src") {
+		t.Error("isExecutableBundle(/Users/dev/my-app/src) = true, want false")
 	}
 }

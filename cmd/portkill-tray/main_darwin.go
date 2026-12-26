@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/maksym-t-dev/port-kill/internal/bridge"
 	"github.com/maksym-t-dev/port-kill/internal/config"
@@ -133,18 +134,10 @@ func openTerminalTUI() error {
 	if err != nil {
 		return err
 	}
-
-	shellCmd := "'" + strings.ReplaceAll(portkillBin, "'", `'\''`) + "'"
-	escaped := strings.ReplaceAll(shellCmd, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-
-	cmd := exec.Command(
-		"osascript",
-		"-e", `tell application "Terminal"`,
-		"-e", `activate`,
-		"-e", fmt.Sprintf(`do script "%s"`, escaped),
-		"-e", `end tell`,
-	)
+	cmd, err := buildTerminalTUICommand(portkillBin)
+	if err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch Terminal.app: %w", err)
 	}
@@ -154,17 +147,69 @@ func openTerminalTUI() error {
 	return nil
 }
 
+func buildTerminalTUICommand(portkillBin string) (*exec.Cmd, error) {
+	if err := validatePortKillBin(portkillBin); err != nil {
+		return nil, err
+	}
+	return exec.Command(
+		"/usr/bin/osascript",
+		"-e", `on run argv`,
+		"-e", `tell application "Terminal"`,
+		"-e", `activate`,
+		"-e", `do script (quoted form of item 1 of argv)`,
+		"-e", `end tell`,
+		"-e", `end run`,
+		"--", portkillBin,
+	), nil
+}
+
+func validatePortKillBin(p string) error {
+	if p == "" || strings.TrimSpace(p) == "" {
+		return fmt.Errorf("executable path is empty")
+	}
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("executable path contains invalid UTF-8")
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			(r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2066 && r <= 0x2069) ||
+			r == 0x200E || r == 0x200F || r == 0x061C {
+			return fmt.Errorf("executable path contains invalid control characters")
+		}
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("executable path must be absolute")
+	}
+	return nil
+}
+
 func resolvePortKillExecutable() (string, error) {
 	if selfPath, err := os.Executable(); err == nil {
 		if resolved, symErr := filepath.EvalSymlinks(selfPath); symErr == nil {
+			if err := validatePortKillBin(resolved); err != nil {
+				return "", fmt.Errorf("invalid resolved executable path: %w", err)
+			}
 			selfPath = resolved
 		}
 		candidate := filepath.Join(filepath.Dir(selfPath), "portkill")
 		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			if resolved, symErr := filepath.EvalSymlinks(candidate); symErr == nil {
+				candidate = resolved
+			}
+			if err := validatePortKillBin(candidate); err != nil {
+				return "", fmt.Errorf("invalid portkill executable path: %w", err)
+			}
 			return candidate, nil
 		}
 	}
 	if found, err := exec.LookPath("portkill"); err == nil {
+		if resolved, symErr := filepath.EvalSymlinks(found); symErr == nil {
+			found = resolved
+		}
+		if err := validatePortKillBin(found); err != nil {
+			return "", fmt.Errorf("invalid portkill executable path: %w", err)
+		}
 		return found, nil
 	}
 	return "", fmt.Errorf("could not locate portkill next to executable or in PATH")

@@ -11,15 +11,18 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	launchAgentLabel = "com.portkill.tray"
-	launchAgentFile  = "com.portkill.tray.plist"
-	autostartExeName = "portkill-tray"
+	launchAgentLabel         = "com.portkill.tray"
+	launchAgentFile          = "com.portkill.tray.plist"
+	autostartExeName         = "portkill-tray"
+	maxLaunchAgentPlistBytes = 64 << 10 // 64 KiB
 )
 
 func launchAgentPath() (string, error) {
@@ -37,12 +40,29 @@ func IsAutostartEnabled() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	data, err := os.ReadFile(plistPath)
+	f, err := os.Open(plistPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxLaunchAgentPlistBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if len(data) > maxLaunchAgentPlistBytes {
+		return false, nil
 	}
 	selfPath, _ := os.Executable()
 	return isValidLaunchAgentPlist(data, selfPath), nil
@@ -79,7 +99,14 @@ func SetAutostartEnabled(enabled bool) error {
 	}
 
 	dir := filepath.Dir(plistPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("LaunchAgents path is not a regular directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat LaunchAgents directory: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create LaunchAgents directory: %w", err)
 	}
 
@@ -96,7 +123,7 @@ func SetAutostartEnabled(enabled bool) error {
 		}
 	}()
 
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		return err
 	}
 	if _, err := tmp.Write(plistBytes); err != nil {
@@ -137,8 +164,11 @@ func validateAutostartPath(p string) error {
 	if strings.TrimSpace(p) == "" {
 		return errors.New("executable path cannot be empty")
 	}
+	if !utf8.ValidString(p) {
+		return errors.New("executable path contains invalid UTF-8")
+	}
 	for _, r := range p {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return errors.New("executable path contains control characters")
 		}
 	}

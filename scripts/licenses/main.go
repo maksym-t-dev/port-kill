@@ -308,7 +308,10 @@ func checkGoModules(rootDir string) ([]licenseEntry, error) {
 
 	var entries []licenseEntry
 	for _, mod := range mods {
-		dir := filepath.Join(modCache, encodeModulePath(mod.Path)+"@"+mod.Version)
+		dir, err := ensureWithinDir(modCache, filepath.Join(modCache, encodeModulePath(mod.Path)+"@"+mod.Version))
+		if err != nil {
+			return nil, fmt.Errorf("Go module %s@%s path invalid: %w", mod.Path, mod.Version, err)
+		}
 		info, err := os.Stat(dir)
 		if err != nil || !info.IsDir() {
 			return nil, fmt.Errorf("Go module %s@%s not found in GOMODCACHE (%s); run `go mod download` first", mod.Path, mod.Version, dir)
@@ -501,10 +504,19 @@ func checkFrontendRuntime(rootDir string, requireNodeModules bool) ([]licenseEnt
 		return nil, fmt.Errorf("parse frontend/package-lock.json: %w", err)
 	}
 
+	nodeModulesDir := filepath.Join(rootDir, "frontend", "node_modules")
 	var entries []licenseEntry
 	for pkgKey, pkg := range lock.Packages {
 		if !strings.HasPrefix(pkgKey, "node_modules/") || pkg.Dev {
 			continue
+		}
+		if strings.Contains(pkgKey, "\\") {
+			return nil, fmt.Errorf("frontend runtime package key %q contains invalid backslash", pkgKey)
+		}
+		for _, seg := range strings.Split(pkgKey, "/") {
+			if seg == ".." {
+				return nil, fmt.Errorf("frontend runtime package key %q contains invalid path traversal segment", pkgKey)
+			}
 		}
 		if !allowedNpmRuntimeLicenses[pkg.License] {
 			return nil, fmt.Errorf("frontend runtime package %s@%s has unsupported license %q", pkgKey, pkg.Version, pkg.License)
@@ -514,7 +526,10 @@ func checkFrontendRuntime(rootDir string, requireNodeModules bool) ([]licenseEnt
 		var texts []string
 
 		if requireNodeModules {
-			pkgDir := filepath.Join(rootDir, "frontend", filepath.FromSlash(pkgKey))
+			pkgDir, err := ensureWithinDir(nodeModulesDir, filepath.Join(rootDir, "frontend", filepath.FromSlash(pkgKey)))
+			if err != nil {
+				return nil, fmt.Errorf("frontend runtime package %s@%s path invalid: %w", pkgName, pkg.Version, err)
+			}
 			licFiles, noticeFiles, err := findRootLegalFiles(pkgDir)
 			if err != nil {
 				return nil, fmt.Errorf("scan frontend package %s: %w", pkgName, err)
@@ -638,13 +653,35 @@ func encodeModulePath(modPath string) string {
 	return b.String()
 }
 
+func ensureWithinDir(baseDir, targetPath string) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve base directory %q: %w", baseDir, err)
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve target path %q: %w", targetPath, err)
+	}
+	absBase = filepath.Clean(absBase)
+	absTarget = filepath.Clean(absTarget)
+
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return "", fmt.Errorf("path %q is outside %q: %w", targetPath, baseDir, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path traversal rejected: %q resolves outside %q", targetPath, baseDir)
+	}
+	return absTarget, nil
+}
+
 func findRootLegalFiles(dir string) (licenses []string, notices []string, err error) {
 	items, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, item := range items {
-		if item.IsDir() {
+		if item.IsDir() || item.Type()&fs.ModeSymlink != 0 {
 			continue
 		}
 		upper := strings.ToUpper(item.Name())

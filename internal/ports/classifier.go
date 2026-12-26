@@ -108,6 +108,13 @@ func Classify(port uint32, procName, cmdline string, isSystem bool) (string, Cat
 			category: CategoryContainer,
 		},
 		{
+			match: func(p string) bool {
+				return p == "orbstack" || p == "gvproxy" || p == "lima" || p == "limactl" || p == "colima" || p == "podman" || p == "rootlesskit"
+			},
+			tag:      "Container",
+			category: CategoryContainer,
+		},
+		{
 			match:    func(p string) bool { return p == "nginx" },
 			tag:      "Nginx",
 			category: CategoryWeb,

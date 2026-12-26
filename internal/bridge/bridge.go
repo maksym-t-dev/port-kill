@@ -27,7 +27,6 @@ const (
 	protectedProcessError = "Protected OS process cannot be terminated from Popover UI"
 	scanTimeout           = 3 * time.Second
 	killTimeout           = 5 * time.Second
-	minRefreshIntervalMs  = 500
 )
 
 // PortItem is the JSON DTO returned to the WebView2 frontend for each socket entry.
@@ -149,12 +148,15 @@ type Bridge struct {
 	killer  process.Killer
 	hooks   HostHooks
 
-	mu             sync.Mutex
-	cfg            config.Config
-	lastEntries    map[int32]ports.PortEntry
-	allowedURLs    map[string]struct{}
-	allowedFolders map[string]struct{}
-	inspectProcess processInspector
+	mu                 sync.Mutex
+	settingsMu         sync.Mutex
+	scanSeq            uint64
+	lastAppliedScanSeq uint64
+	cfg                config.Config
+	lastEntries        map[int32]ports.PortEntry
+	allowedURLs        map[string]struct{}
+	allowedFolders     map[string]struct{}
+	inspectProcess     processInspector
 }
 
 type processInfo struct {
@@ -201,16 +203,18 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
 	defer cancel()
 
+	b.mu.Lock()
+	b.scanSeq++
+	seq := b.scanSeq
+	cfg := b.cfg
+	b.mu.Unlock()
+
 	// Always scan with IncludeAll: true so dev_count, total_count, and the PID safety
 	// cache remain consistent regardless of which tab is active.
 	entries, err := b.scanner.Scan(ctx, ports.ScanOptions{IncludeAll: true})
 	if err != nil {
-		return PortListResponse{Items: []PortItem{}, Error: err.Error()}, err
+		return PortListResponse{Items: []PortItem{}, Error: sanitize.Text(err.Error())}, err
 	}
-
-	b.mu.Lock()
-	cfg := b.cfg
-	b.mu.Unlock()
 
 	nextCache := make(map[int32]ports.PortEntry, len(entries))
 	nextURLs := make(map[string]struct{})
@@ -228,6 +232,11 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 			devCount++
 		}
 
+		if !showAll && (e.IsSystem || !listening) {
+			hiddenItems = append(hiddenItems, toHiddenPortItem(e))
+			continue
+		}
+
 		if e.Cwd != "" {
 			if _, seen := checkedFolders[e.Cwd]; !seen {
 				checkedFolders[e.Cwd] = struct{}{}
@@ -237,16 +246,6 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 			}
 		}
 
-		if !showAll && (e.IsSystem || !listening) {
-			if listening {
-				if u := localURLForEntry(e); u != "" {
-					nextURLs[u] = struct{}{}
-				}
-			}
-			hiddenItems = append(hiddenItems, toHiddenPortItem(e))
-			continue
-		}
-
 		item := toPortItem(e, cfg.IsFavorite(e.Port))
 		if item.LocalURL != "" {
 			nextURLs[item.LocalURL] = struct{}{}
@@ -254,13 +253,18 @@ func (b *Bridge) ListPorts(tab string) (PortListResponse, error) {
 		items = append(items, item)
 	}
 
+	committed := false
 	b.mu.Lock()
-	b.lastEntries = nextCache
-	b.allowedURLs = nextURLs
-	b.allowedFolders = nextFolders
+	if seq >= b.lastAppliedScanSeq {
+		b.lastAppliedScanSeq = seq
+		b.lastEntries = nextCache
+		b.allowedURLs = nextURLs
+		b.allowedFolders = nextFolders
+		committed = true
+	}
 	b.mu.Unlock()
 
-	if b.hooks.OnDevCountChanged != nil {
+	if committed && b.hooks.OnDevCountChanged != nil {
 		b.hooks.OnDevCountChanged(devCount)
 	}
 
@@ -286,6 +290,14 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 	cached, hasCached := b.lastEntries[pid]
 	inspect := b.inspectProcess
 	b.mu.Unlock()
+
+	if !hasCached {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   fmt.Sprintf("PID %d is not in the active port list; refresh the port list and try again", pid),
+		}, nil
+	}
 
 	if inspect == nil {
 		inspect = defaultInspectProcess
@@ -333,6 +345,14 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 		}, nil
 	}
 
+	if info.createTime <= 0 || strings.TrimSpace(info.name) == "" {
+		return KillResponse{
+			Success: false,
+			PID:     pid,
+			Error:   fmt.Sprintf("cannot verify process identity for PID %d; refresh the port list and try again", pid),
+		}, nil
+	}
+
 	if hasCached {
 		if cached.IsSystem {
 			return KillResponse{
@@ -377,7 +397,7 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 
 	if b.killer == nil {
 		err := errors.New("process killer is not configured")
-		return KillResponse{Success: false, PID: pid, Error: err.Error()}, err
+		return KillResponse{Success: false, PID: pid, Error: sanitize.Text(err.Error())}, err
 	}
 
 	mode := process.ModeGraceful
@@ -404,7 +424,7 @@ func (b *Bridge) KillPort(pid int32, tree bool, confirmSensitive bool) (KillResp
 			Success:     false,
 			PID:         pid,
 			KilledCount: res.KilledCount,
-			Error:       res.Err.Error(),
+			Error:       sanitize.Text(res.Err.Error()),
 		}, nil
 	}
 
@@ -447,12 +467,21 @@ func (b *Bridge) GetSettings() (SettingsDTO, error) {
 
 // SaveSettings validates, applies, and persists updated desktop preferences.
 func (b *Bridge) SaveSettings(req SettingsDTO) (SettingsDTO, error) {
+	b.settingsMu.Lock()
+	defer b.settingsMu.Unlock()
+
 	theme := normalizeTheme(req.Theme)
 	interval := req.RefreshIntervalMs
-	if interval < minRefreshIntervalMs {
-		interval = minRefreshIntervalMs
+	if interval < config.MinRefreshIntervalMs {
+		interval = config.MinRefreshIntervalMs
 	}
-	hotkey := strings.TrimSpace(req.Hotkey)
+	if interval > config.MaxRefreshIntervalMs {
+		interval = config.MaxRefreshIntervalMs
+	}
+	hotkey := sanitize.Text(strings.TrimSpace(req.Hotkey))
+	if len(hotkey) > config.MaxHotkeyLen {
+		return SettingsDTO{}, fmt.Errorf("hotkey exceeds maximum length of %d characters", config.MaxHotkeyLen)
+	}
 
 	b.mu.Lock()
 	nextCfg := b.cfg
@@ -463,7 +492,15 @@ func (b *Bridge) SaveSettings(req SettingsDTO) (SettingsDTO, error) {
 	nextCfg.Hotkey = hotkey
 	nextCfg.ShowAdvancedTab = req.ShowAdvancedTab
 
+	var prevAuto bool
+	var hasPrevAuto bool
 	if b.hooks.SetAutostart != nil {
+		if b.hooks.GetAutostart != nil {
+			if cur, err := b.hooks.GetAutostart(); err == nil {
+				prevAuto = cur
+				hasPrevAuto = true
+			}
+		}
 		if err := b.hooks.SetAutostart(req.Autostart); err != nil {
 			return SettingsDTO{}, err
 		}
@@ -474,6 +511,9 @@ func (b *Bridge) SaveSettings(req SettingsDTO) (SettingsDTO, error) {
 		saveFn = config.Save
 	}
 	if err := saveFn(nextCfg); err != nil {
+		if b.hooks.SetAutostart != nil && hasPrevAuto {
+			_ = b.hooks.SetAutostart(prevAuto)
+		}
 		return SettingsDTO{}, err
 	}
 
@@ -484,7 +524,7 @@ func (b *Bridge) SaveSettings(req SettingsDTO) (SettingsDTO, error) {
 	var hotkeyErr string
 	if b.hooks.ApplyHotkey != nil {
 		if err := b.hooks.ApplyHotkey(nextCfg.Hotkey); err != nil {
-			hotkeyErr = err.Error()
+			hotkeyErr = sanitize.Text(err.Error())
 		}
 	}
 
@@ -554,7 +594,7 @@ func (b *Bridge) GetAppInfo() AppInfoDTO {
 func (b *Bridge) OpenURL(rawURL string) (ActionResponse, error) {
 	validURL, err := opener.ValidateHTTPURL(rawURL)
 	if err != nil {
-		return ActionResponse{Success: false, Error: err.Error()}, nil
+		return ActionResponse{Success: false, Error: sanitize.Text(err.Error())}, nil
 	}
 
 	b.mu.Lock()
@@ -573,7 +613,7 @@ func (b *Bridge) OpenURL(rawURL string) (ActionResponse, error) {
 		openFn = opener.OpenURL
 	}
 	if err := openFn(validURL); err != nil {
-		return ActionResponse{Success: false, Error: err.Error()}, nil
+		return ActionResponse{Success: false, Error: sanitize.Text(err.Error())}, nil
 	}
 
 	return ActionResponse{
@@ -586,7 +626,7 @@ func (b *Bridge) OpenURL(rawURL string) (ActionResponse, error) {
 func (b *Bridge) OpenFolder(dir string) (ActionResponse, error) {
 	cleanDir, err := opener.ValidateFolder(dir)
 	if err != nil {
-		return ActionResponse{Success: false, Error: err.Error()}, nil
+		return ActionResponse{Success: false, Error: sanitize.Text(err.Error())}, nil
 	}
 
 	b.mu.Lock()
@@ -605,7 +645,7 @@ func (b *Bridge) OpenFolder(dir string) (ActionResponse, error) {
 		openFn = opener.OpenFolder
 	}
 	if err := openFn(cleanDir); err != nil {
-		return ActionResponse{Success: false, Error: err.Error()}, nil
+		return ActionResponse{Success: false, Error: sanitize.Text(err.Error())}, nil
 	}
 
 	return ActionResponse{
@@ -666,6 +706,8 @@ func defaultInspectProcess(ctx context.Context, pid int32) (processInfo, error) 
 
 	if exe, exeErr := p.ExeWithContext(ctx); exeErr == nil {
 		info.exe = exe
+	} else if isAccessDeniedErr(exeErr) {
+		info.accessDenied = true
 	}
 
 	return info, nil
@@ -721,22 +763,30 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 	// Compute localURL from raw e.Cmdline before secret masking so HTTPS flags are preserved.
 	localURL := localURLForEntry(e)
 
-	key := e.Key()
-	if e.Status != "" && e.Status != "LISTEN" && e.Status != "NONE" {
-		key += ":" + e.Status
+	protocol := sanitize.Text(string(e.Protocol))
+	family := sanitize.Text(e.Family)
+	localAddr := sanitize.Text(e.LocalAddr)
+	remoteAddr := sanitize.Text(e.RemoteAddr)
+	status := sanitize.Text(e.Status)
+	category := sanitize.Text(string(e.Category))
+	containerID := sanitize.Text(e.ContainerID)
+
+	key := sanitize.Text(e.Key())
+	if status != "" && status != "LISTEN" && status != "NONE" {
+		key += ":" + status
 	}
-	if e.RemoteAddr != "" {
-		key += ":" + e.RemoteAddr
+	if remoteAddr != "" {
+		key += ":" + remoteAddr
 	}
 
 	return PortItem{
 		Key:             key,
 		Port:            e.Port,
-		Protocol:        string(e.Protocol),
-		Family:          e.Family,
-		LocalAddr:       e.LocalAddr,
-		RemoteAddr:      e.RemoteAddr,
-		Status:          e.Status,
+		Protocol:        protocol,
+		Family:          family,
+		LocalAddr:       localAddr,
+		RemoteAddr:      remoteAddr,
+		Status:          status,
 		PID:             e.PID,
 		PPID:            e.PPID,
 		ParentName:      sanitize.Text(e.ParentName),
@@ -751,12 +801,12 @@ func toPortItem(e ports.PortEntry, isFavorite bool) PortItem {
 		UptimeFormatted: formatUptime(e.Uptime),
 		ChildrenCount:   e.ChildrenCount,
 		Tag:             sanitize.Text(e.Tag),
-		Category:        string(e.Category),
+		Category:        category,
 		IsFavorite:      isFavorite,
 		IsSystem:        e.IsSystem,
 		SystemReason:    sanitize.Text(e.SystemReason),
 		ReadOnly:        e.IsSystem,
-		ContainerID:     e.ContainerID,
+		ContainerID:     containerID,
 		ContainerName:   sanitize.Text(e.ContainerName),
 		ContainerImage:  sanitize.Text(e.ContainerImage),
 		ContainerHost:   e.ContainerHost,

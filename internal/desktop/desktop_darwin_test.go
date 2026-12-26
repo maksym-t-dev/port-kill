@@ -9,6 +9,7 @@ package desktop
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,6 +100,81 @@ func TestLaunchAgentPlistRoundTrip(t *testing.T) {
 	}
 	if isValidLaunchAgentPlist([]byte("<plist></plist>"), exePath) {
 		t.Fatal("isValidLaunchAgentPlist returned true for empty plist")
+	}
+
+	t.Run("rejects C1 controls in autostart path", func(t *testing.T) {
+		for _, bad := range []string{
+			"/Applications/PortKill\u0085/portkill-tray",
+			"/Applications/PortKill\u009b/portkill-tray",
+		} {
+			if err := validateAutostartPath(bad); err == nil {
+				t.Fatalf("validateAutostartPath(%q) expected error, got nil", bad)
+			}
+		}
+	})
+
+	t.Run("IsAutostartEnabled rejects oversized plist", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		plistPath, err := launchAgentPath()
+		if err != nil {
+			t.Fatalf("launchAgentPath: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o700); err != nil {
+			t.Fatalf("mkdir LaunchAgents: %v", err)
+		}
+		oversized := append(append([]byte(nil), plist...), []byte(strings.Repeat(" ", maxLaunchAgentPlistBytes+1))...)
+		if err := os.WriteFile(plistPath, oversized, 0o600); err != nil {
+			t.Fatalf("write oversized plist: %v", err)
+		}
+		enabled, err := IsAutostartEnabled()
+		if err != nil {
+			t.Fatalf("IsAutostartEnabled unexpected error: %v", err)
+		}
+		if enabled {
+			t.Fatal("expected IsAutostartEnabled to reject oversized plist (>64 KiB)")
+		}
+	})
+}
+
+func TestEnsurePrivateDirAndSocketFallbackDarwin(t *testing.T) {
+	tmp := t.TempDir()
+	privDir := filepath.Join(tmp, "private")
+	if err := ensurePrivateDir(privDir); err != nil {
+		t.Fatalf("ensurePrivateDir(%q) failed: %v", privDir, err)
+	}
+	info, err := os.Lstat(privDir)
+	if err != nil {
+		t.Fatalf("Lstat(%q): %v", privDir, err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("ensurePrivateDir perms = %o, want 700", info.Mode().Perm())
+	}
+
+	target := filepath.Join(tmp, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("Mkdir target: %v", err)
+	}
+	linkDir := filepath.Join(tmp, "symlink-dir")
+	if err := os.Symlink(target, linkDir); err == nil {
+		if err := ensurePrivateDir(linkDir); err == nil {
+			t.Fatal("expected ensurePrivateDir to reject symlinked directory")
+		}
+	}
+
+	shortDir := filepath.Join(tmp, "pk")
+	shortSock := instanceSocketPath(shortDir)
+	if shortSock != filepath.Join(shortDir, instanceSockFileName) {
+		t.Fatalf("expected short socket path %q, got %q", filepath.Join(shortDir, instanceSockFileName), shortSock)
+	}
+
+	longDir := filepath.Join(tmp, strings.Repeat("d", 110))
+	fallbackSock := instanceSocketPath(longDir)
+	if fallbackSock == "" || len(fallbackSock) >= 100 {
+		t.Fatalf("expected valid short fallback socket path, got %q (len=%d)", fallbackSock, len(fallbackSock))
+	}
+	if !strings.HasPrefix(fallbackSock, "/tmp/pk-") {
+		t.Fatalf("expected fallback socket path under /tmp/pk-*, got %q", fallbackSock)
 	}
 }
 

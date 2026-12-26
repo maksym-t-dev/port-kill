@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maksym-t-dev/port-kill/internal/buildinfo"
@@ -153,7 +154,10 @@ func NewApp(scanner ports.Scanner, killer process.Killer, cfg config.Config, ini
 	}
 }
 
+var osc52Mu sync.Mutex
+
 func defaultCopyClipboard(text string) error {
+	text = sanitize.Text(text)
 	clipErr := clipboard.WriteAll(text)
 	if clipErr == nil {
 		return nil
@@ -161,7 +165,9 @@ func defaultCopyClipboard(text string) error {
 	if !sanitize.IsTerminal(os.Stdout.Fd()) {
 		return clipErr
 	}
-	if _, oscErr := osc52.New(text).Limit(100000).WriteTo(os.Stdout); oscErr != nil {
+	osc52Mu.Lock()
+	defer osc52Mu.Unlock()
+	if _, oscErr := osc52.New(text).Limit(65536).WriteTo(os.Stdout); oscErr != nil {
 		return fmt.Errorf("clipboard: %v; osc52 fallback: %w", clipErr, oscErr)
 	}
 	return nil
@@ -208,7 +214,14 @@ func (a *App) killCmd(targets []ports.PortEntry, mode process.KillMode) tea.Cmd 
 				continue
 			}
 			seenPIDs[t.PID] = true
-			results = append(results, killer.Kill(ctx, t.PID, mode))
+			if sk, ok := killer.(process.SafeKiller); ok {
+				results = append(results, sk.KillWithOptions(ctx, t.PID, process.KillOptions{
+					Mode:               mode,
+					ExpectedCreateTime: t.CreateTime,
+				}))
+			} else {
+				results = append(results, killer.Kill(ctx, t.PID, mode))
+			}
 		}
 		return killDoneMsg{targets: targets, mode: mode, results: results}
 	}

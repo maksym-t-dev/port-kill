@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"testing"
@@ -386,5 +387,209 @@ func TestKillTreeSkipsProtectedAndEscalatesUnixSurvivors(t *testing.T) {
 	}
 	if len(forceCalls) != 1 || forceCalls[0] != stubbornChild {
 		t.Fatalf("expected SIGKILL only for survivor %d, got %v", stubbornChild, forceCalls)
+	}
+}
+
+func TestKillerRefusesNegativePIDs(t *testing.T) {
+	k := NewKiller()
+	ctx := context.Background()
+	for _, pid := range []int32{-1, -100, math.MinInt32} {
+		for _, mode := range []KillMode{ModeGraceful, ModeForce, ModeTree} {
+			if res := k.Kill(ctx, pid, mode); res.Err == nil {
+				t.Errorf("Kill(pid=%d, mode=%v) expected error, got nil", pid, mode)
+			}
+		}
+	}
+}
+
+func TestSafeKillerEnforcesExpectedCreateTimeInForceAndTreeModes(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "PORTKILL_HELPER_SLEEP=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+	}()
+
+	pid := int32(cmd.Process.Pid)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p, err := goprocess.NewProcessWithContext(ctx, pid)
+	if err != nil {
+		t.Fatalf("NewProcessWithContext: %v", err)
+	}
+	actualCT, err := p.CreateTimeWithContext(ctx)
+	if err != nil || actualCT <= 0 {
+		t.Skipf("CreateTimeWithContext unavailable on this environment: ct=%d err=%v", actualCT, err)
+	}
+
+	k := NewKiller()
+	for _, tc := range []struct {
+		name string
+		mode KillMode
+	}{
+		{name: "ModeForce", mode: ModeForce},
+		{name: "ModeTree", mode: ModeTree},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := k.KillWithOptions(ctx, pid, KillOptions{
+				Mode:               tc.mode,
+				ExpectedCreateTime: actualCT - 5000,
+			})
+			if res.Err == nil {
+				t.Fatalf("%s: expected ExpectedCreateTime mismatch to fail closed", tc.name)
+			}
+			running, runErr := p.IsRunningWithContext(ctx)
+			if runErr != nil || !running {
+				t.Fatalf("%s: process should remain alive after mismatch (running=%v err=%v)", tc.name, running, runErr)
+			}
+		})
+	}
+
+	res := k.KillWithOptions(ctx, pid, KillOptions{
+		Mode:               ModeForce,
+		ExpectedCreateTime: actualCT,
+	})
+	if res.Err != nil {
+		t.Fatalf("ModeForce with matching ExpectedCreateTime failed: %v", res.Err)
+	}
+	_ = cmd.Wait()
+}
+
+func TestKillTreeDirectSkipsProtectedSelfAndNonPositiveDescendants(t *testing.T) {
+	ctx := context.Background()
+	rootPID := testutil.SafePID(30)
+	protectedChild := testutil.SafePID(31)
+	normalChild := testutil.SafePID(32)
+	selfPID := int32(os.Getpid())
+
+	var forced []int32
+	ops := treeKillOps{
+		goos: "windows",
+		collectFn: func(_ context.Context, _ int32) []int32 {
+			return []int32{0, -10, selfPID, protectedChild, normalChild, rootPID}
+		},
+		safetyFn: func(_ context.Context, pid int32) bool {
+			return pid == protectedChild
+		},
+		forceFn: func(_ context.Context, pid int32) error {
+			forced = append(forced, pid)
+			return nil
+		},
+	}
+
+	killed, err := killTreeWithOps(ctx, rootPID, ops)
+	if err != nil {
+		t.Fatalf("killTreeWithOps unexpected error: %v", err)
+	}
+	if killed != 2 {
+		t.Fatalf("expected 2 killed processes (normalChild + rootPID), got %d (forced=%v)", killed, forced)
+	}
+	if len(forced) != 2 || forced[0] != normalChild || forced[1] != rootPID {
+		t.Fatalf("expected forced=[%d %d], got %v", normalChild, rootPID, forced)
+	}
+}
+
+func TestCollectPostOrderTargetsWithPreservesCreateTimeAndChecksImmediateParent(t *testing.T) {
+	ctx := context.Background()
+	rootPID := testutil.SafePID(40)
+	childPID := testutil.SafePID(41)
+	validGrandchild := testutil.SafePID(42)
+	olderThanParent := testutil.SafePID(43)
+
+	const (
+		rootCT       = int64(100_000)
+		childCT      = int64(110_000)
+		grandchildCT = int64(112_000)
+		staleGrandCT = int64(105_000) // newer than rootCT, but >1s older than immediate parent childCT
+	)
+
+	listPPIDs := func(_ context.Context) (map[int32][]int32, error) {
+		return map[int32][]int32{
+			rootPID:  {childPID},
+			childPID: {validGrandchild, olderThanParent},
+		}, nil
+	}
+	getCT := func(_ context.Context, pid int32) (int64, error) {
+		switch pid {
+		case rootPID:
+			return rootCT, nil
+		case childPID:
+			return childCT, nil
+		case validGrandchild:
+			return grandchildCT, nil
+		case olderThanParent:
+			return staleGrandCT, nil
+		default:
+			return 0, errors.New("unknown pid")
+		}
+	}
+
+	got := collectPostOrderTargetsWith(ctx, rootPID, rootCT, listPPIDs, getCT)
+	want := []procTarget{
+		{pid: validGrandchild, createTime: grandchildCT},
+		{pid: childPID, createTime: childCT},
+		{pid: rootPID, createTime: rootCT},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("target[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestKillTreeGracefulThenForceSkipsReusedPIDOnEscalation(t *testing.T) {
+	ctx := context.Background()
+	rootPID := testutil.SafePID(50)
+	reusedChild := testutil.SafePID(51)
+	const origCT = int64(200_000)
+
+	var termCalls, forceCalls []int32
+	verifyCount := 0
+	ops := treeKillOps{
+		goos:        "linux",
+		graceWindow: 20 * time.Millisecond,
+		targets: []procTarget{
+			{pid: reusedChild, createTime: origCT},
+			{pid: rootPID, createTime: origCT},
+		},
+		verifyCTFn: func(_ context.Context, pid int32, expectedCT int64) error {
+			if pid == reusedChild {
+				verifyCount++
+				// Pass initial pre-SIGTERM check, then fail on escalation checks (simulating PID reuse).
+				if verifyCount >= 2 {
+					return errors.New("process identity mismatch (PID may have been reused)")
+				}
+			}
+			return nil
+		},
+		termFn: func(_ context.Context, pid int32) error {
+			termCalls = append(termCalls, pid)
+			return nil
+		},
+		runningFn: func(_ context.Context, pid int32) (bool, error) {
+			return pid == reusedChild, nil
+		},
+		forceFn: func(_ context.Context, pid int32) error {
+			forceCalls = append(forceCalls, pid)
+			return nil
+		},
+	}
+
+	_, err := killTreeWithOps(ctx, rootPID, ops)
+	if err != nil {
+		t.Fatalf("killTreeWithOps unexpected error: %v", err)
+	}
+	if len(forceCalls) != 0 {
+		t.Fatalf("SIGKILL must NOT be sent to reused PID during escalation, got forceCalls=%v", forceCalls)
 	}
 }

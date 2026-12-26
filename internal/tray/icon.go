@@ -24,6 +24,7 @@ const (
 	icoAndMaskStride = ((icoSize + 31) / 32) * 4
 	icoAndMaskSize   = icoAndMaskStride * icoSize
 	icoImageResSize  = bmpInfoHdrSize + icoPixelDataSize + icoAndMaskSize
+	maxPNGSize       = 512
 )
 
 type point2D struct {
@@ -130,6 +131,9 @@ func GeneratePNGSize(size int) []byte {
 	if size <= 0 {
 		size = 44
 	}
+	if size > maxPNGSize {
+		size = maxPNGSize
+	}
 	const subSamples = 4
 	const invSamples = 1.0 / float64(subSamples*subSamples)
 	scale := float64(icoSize) / float64(size)
@@ -183,7 +187,7 @@ func ValidateICOHeader(data []byte) error {
 	}
 	offset := binary.LittleEndian.Uint32(data[18:22])
 	resSize := binary.LittleEndian.Uint32(data[14:18])
-	if int(offset)+int(resSize) > len(data) {
+	if uint64(offset)+uint64(resSize) > uint64(len(data)) {
 		return errors.New("ICO directory entry exceeds buffer length")
 	}
 	return nil

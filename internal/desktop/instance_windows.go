@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -19,6 +20,31 @@ import (
 // SingleInstanceMutexName is the Win32 named mutex used to ensure only one
 // PortKill tray instance runs per user session.
 const SingleInstanceMutexName = `Local\PortKillTraySingleInstance`
+
+var (
+	procEnumWindows    = user32.NewProc("EnumWindows")
+	procGetClassNameW  = user32.NewProc("GetClassNameW")
+	procGetWindowTextW = user32.NewProc("GetWindowTextW")
+)
+
+type enumWindowState struct {
+	mu       sync.Mutex
+	selfPath string
+	notified bool
+}
+
+var (
+	enumState        enumWindowState
+	enumCallbackPtr  uintptr
+	enumCallbackOnce sync.Once
+)
+
+func getEnumWindowsCallback() uintptr {
+	enumCallbackOnce.Do(func() {
+		enumCallbackPtr = windows.NewCallback(enumPopoverWindowProc)
+	})
+	return enumCallbackPtr
+}
 
 // InstanceLock holds an acquired Win32 single-instance mutex handle.
 type InstanceLock struct {
@@ -50,29 +76,67 @@ func AcquireSingleInstance() (lock *InstanceLock, acquired bool, err error) {
 	return &InstanceLock{handle: handle}, true, nil
 }
 
-// NotifyExistingInstance locates an already-running PortKill popover window
-// owned by the same executable and posts showPopoverMsg() to bring it to the foreground.
+// NotifyExistingInstance enumerates top-level windows to locate an already-running
+// PortKill popover window owned by the same executable and posts showPopoverMsg()
+// to bring it to the foreground.
 func NotifyExistingInstance() bool {
-	classPtr, err := windows.UTF16PtrFromString(popoverWindowClass)
-	if err != nil {
-		return false
-	}
-	titlePtr, err := windows.UTF16PtrFromString(popoverWindowTitle)
+	selfPath, err := os.Executable()
 	if err != nil {
 		return false
 	}
 
-	hwnd, _, _ := procFindWindowW.Call(
-		uintptr(unsafe.Pointer(classPtr)),
-		uintptr(unsafe.Pointer(titlePtr)),
-	)
-	if hwnd == 0 {
-		return false
+	enumState.mu.Lock()
+	defer enumState.mu.Unlock()
+	enumState.selfPath = selfPath
+	enumState.notified = false
+	defer func() { enumState.selfPath = "" }()
+
+	_, _, _ = procEnumWindows.Call(getEnumWindowsCallback(), 0)
+	return enumState.notified
+}
+
+func enumPopoverWindowProc(hwnd uintptr, _ uintptr) uintptr {
+	if !windowMatchesClassAndTitle(hwnd, popoverWindowClass, popoverWindowTitle) {
+		return 1
 	}
 
 	var pid uint32
 	_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid == 0 || !isSameExecutableProcess(pid) {
+	if pid == 0 {
+		return 1
+	}
+
+	if notifyVerifiedWindow(hwnd, pid, enumState.selfPath) {
+		enumState.notified = true
+		return 0
+	}
+	return 1
+}
+
+func windowMatchesClassAndTitle(hwnd uintptr, wantClass, wantTitle string) bool {
+	var classBuf [64]uint16
+	classLen, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&classBuf[0])), uintptr(len(classBuf)))
+	if classLen == 0 || windows.UTF16ToString(classBuf[:classLen]) != wantClass {
+		return false
+	}
+
+	var titleBuf [64]uint16
+	titleLen, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
+	if titleLen == 0 || windows.UTF16ToString(titleBuf[:titleLen]) != wantTitle {
+		return false
+	}
+	return true
+}
+
+func notifyVerifiedWindow(hwnd uintptr, pid uint32, selfPath string) bool {
+	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(proc)
+
+	targetPath, err := queryProcessImagePathByHandle(proc)
+	if err != nil || !sameExecutablePath(targetPath, selfPath) {
 		return false
 	}
 
@@ -106,7 +170,10 @@ func queryProcessImagePath(pid uint32) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(proc)
+	return queryProcessImagePathByHandle(proc)
+}
 
+func queryProcessImagePathByHandle(proc windows.Handle) (string, error) {
 	size := uint32(1024)
 	for size <= windows.MAX_LONG_PATH {
 		buf := make([]uint16, size)

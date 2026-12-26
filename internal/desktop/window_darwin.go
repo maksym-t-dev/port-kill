@@ -46,6 +46,8 @@ type Popover struct {
 	bridge *bridge.Bridge
 	cb     PopoverCallbacks
 
+	hostMu      sync.RWMutex
+	rpcSem      chan struct{}
 	closed      atomic.Bool
 	destroyOnce sync.Once
 	quitOnce    sync.Once
@@ -110,6 +112,7 @@ func NewPopover(b *bridge.Bridge, iconPNG []byte, cb PopoverCallbacks) (*Popover
 		host:   host,
 		bridge: b,
 		cb:     cb,
+		rpcSem: make(chan struct{}, 16),
 	}
 	setActivePopover(p)
 	return p, nil
@@ -117,11 +120,17 @@ func NewPopover(b *bridge.Bridge, iconPNG []byte, cb PopoverCallbacks) (*Popover
 
 // Run starts the macOS NSApplication event loop on the main thread and blocks until Quit.
 func (p *Popover) Run() {
-	if p == nil || p.host == nil {
+	if p == nil {
+		return
+	}
+	p.hostMu.RLock()
+	h := p.host
+	p.hostMu.RUnlock()
+	if h == nil {
 		return
 	}
 	defer p.Destroy()
-	C.pk_host_run(p.host)
+	C.pk_host_run(h)
 }
 
 // Destroy releases the underlying Cocoa/WebKit resources. Safe to call multiple times.
@@ -134,9 +143,12 @@ func (p *Popover) Destroy() {
 		if getActivePopover() == p {
 			setActivePopover(nil)
 		}
-		if p.host != nil {
-			C.pk_host_destroy(p.host)
-			p.host = nil
+		p.hostMu.Lock()
+		h := p.host
+		p.host = nil
+		p.hostMu.Unlock()
+		if h != nil {
+			C.pk_host_destroy(h)
 		}
 	})
 }
@@ -153,6 +165,8 @@ func (p *Popover) Quit() {
 		p.hotkeySpec = HotkeySpec{}
 		p.visible = false
 		p.mu.Unlock()
+		p.hostMu.RLock()
+		defer p.hostMu.RUnlock()
 		if p.host != nil {
 			C.pk_host_quit(p.host)
 		}
@@ -161,7 +175,7 @@ func (p *Popover) Quit() {
 
 // Show displays and focuses the popover positioned below the macOS menu bar icon.
 func (p *Popover) Show() {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
 		return
 	}
 	p.mu.Lock()
@@ -169,31 +183,46 @@ func (p *Popover) Show() {
 	p.visible = true
 	p.mu.Unlock()
 
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
+		return
+	}
 	C.pk_host_show(p.host)
 }
 
 // Hide hides the popover window.
 func (p *Popover) Hide() {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
 		return
 	}
 	p.mu.Lock()
 	p.visible = false
 	p.mu.Unlock()
 
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
+		return
+	}
 	C.pk_host_hide(p.host)
 }
 
 // SetPinned pins or unpins the popover window on top of all windows.
 // While pinned, clicking outside the popover will not auto-hide it.
 func (p *Popover) SetPinned(pinned bool) {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
 		return
 	}
 	p.mu.Lock()
 	p.pinned = pinned
 	p.mu.Unlock()
 
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
+		return
+	}
 	val := C.int(0)
 	if pinned {
 		val = 1
@@ -203,7 +232,12 @@ func (p *Popover) SetPinned(pinned bool) {
 
 // SetCollapsed collapses or expands the popover window to its compact header bar.
 func (p *Popover) SetCollapsed(collapsed bool) {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
 		return
 	}
 	val := C.int(0)
@@ -215,7 +249,12 @@ func (p *Popover) SetCollapsed(collapsed bool) {
 
 // StartDrag begins an interactive native window drag from the current mouse-down event.
 func (p *Popover) StartDrag() {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
 		return
 	}
 	C.pk_host_start_drag(p.host)
@@ -260,7 +299,12 @@ func (p *Popover) ToggleFromTray() {
 
 // UpdateDevCount updates the menu bar icon tooltip with the current active dev port count.
 func (p *Popover) UpdateDevCount(count int) {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
 		return
 	}
 	var tip string
@@ -279,7 +323,12 @@ func (p *Popover) UpdateDevCount(count int) {
 
 // SetAutostartChecked synchronizes the menu bar context menu checkbox with settings changes.
 func (p *Popover) SetAutostartChecked(checked bool) {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
 		return
 	}
 	val := C.int(0)
@@ -295,7 +344,7 @@ func (p *Popover) ApplyHotkey(hotkey string) error {
 	if err != nil {
 		return err
 	}
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
 		return errors.New("popover window is closed")
 	}
 
@@ -303,6 +352,12 @@ func (p *Popover) ApplyHotkey(hotkey string) error {
 	oldSpec := p.hotkeySpec
 	hadOld := p.hasHotkey
 	p.mu.Unlock()
+
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
+		return errors.New("popover window is closed")
+	}
 
 	if !enabled {
 		if hadOld {
@@ -345,13 +400,23 @@ func (p *Popover) handleWindowResignKey() {
 	}
 	p.mu.Unlock()
 
-	if shouldHide && p.host != nil {
+	if !shouldHide {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if !p.closed.Load() && p.host != nil {
 		C.pk_host_hide(p.host)
 	}
 }
 
 func (p *Popover) evalJS(script string) {
-	if p == nil || p.closed.Load() || p.host == nil {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.hostMu.RLock()
+	defer p.hostMu.RUnlock()
+	if p.closed.Load() || p.host == nil {
 		return
 	}
 	cScript := C.CString(script)
@@ -384,7 +449,18 @@ func (p *Popover) handleJSMessage(reqID int64, method, argsJSON string) {
 		p.resolveJS(reqID, nil)
 		return
 	}
+	if p.rpcSem != nil {
+		select {
+		case p.rpcSem <- struct{}{}:
+		default:
+			p.rejectJS(reqID, "too many concurrent bridge requests")
+			return
+		}
+	}
 	go func() {
+		if p.rpcSem != nil {
+			defer func() { <-p.rpcSem }()
+		}
 		var rawArgs []json.RawMessage
 		if err := json.Unmarshal([]byte(argsJSON), &rawArgs); err != nil {
 			p.rejectJS(reqID, fmt.Sprintf("decode arguments: %v", err))
@@ -395,7 +471,10 @@ func (p *Popover) handleJSMessage(reqID int64, method, argsJSON string) {
 		case "pkListPorts":
 			var tab string
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &tab)
+				if err := json.Unmarshal(rawArgs[0], &tab); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid tab argument: %v", err))
+					return
+				}
 			}
 			res, err := p.bridge.ListPorts(tab)
 			if err != nil {
@@ -409,13 +488,22 @@ func (p *Popover) handleJSMessage(reqID int64, method, argsJSON string) {
 			var tree bool
 			var confirmSensitive bool
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &pid)
+				if err := json.Unmarshal(rawArgs[0], &pid); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid pid argument: %v", err))
+					return
+				}
 			}
 			if len(rawArgs) > 1 {
-				_ = json.Unmarshal(rawArgs[1], &tree)
+				if err := json.Unmarshal(rawArgs[1], &tree); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid tree argument: %v", err))
+					return
+				}
 			}
 			if len(rawArgs) > 2 {
-				_ = json.Unmarshal(rawArgs[2], &confirmSensitive)
+				if err := json.Unmarshal(rawArgs[2], &confirmSensitive); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid confirmSensitive argument: %v", err))
+					return
+				}
 			}
 			res, err := p.bridge.KillPort(pid, tree, confirmSensitive)
 			if err != nil {
@@ -465,21 +553,30 @@ func (p *Popover) handleJSMessage(reqID int64, method, argsJSON string) {
 		case "pkSetPinned":
 			var pinned bool
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &pinned)
+				if err := json.Unmarshal(rawArgs[0], &pinned); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid pinned argument: %v", err))
+					return
+				}
 			}
 			p.resolveJS(reqID, p.bridge.SetPinned(pinned))
 
 		case "pkSetCollapsed":
 			var collapsed bool
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &collapsed)
+				if err := json.Unmarshal(rawArgs[0], &collapsed); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid collapsed argument: %v", err))
+					return
+				}
 			}
 			p.resolveJS(reqID, p.bridge.SetCollapsed(collapsed))
 
 		case "pkOpenURL":
 			var rawURL string
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &rawURL)
+				if err := json.Unmarshal(rawArgs[0], &rawURL); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid url argument: %v", err))
+					return
+				}
 			}
 			res, err := p.bridge.OpenURL(rawURL)
 			if err != nil {
@@ -491,7 +588,10 @@ func (p *Popover) handleJSMessage(reqID int64, method, argsJSON string) {
 		case "pkOpenFolder":
 			var dir string
 			if len(rawArgs) > 0 {
-				_ = json.Unmarshal(rawArgs[0], &dir)
+				if err := json.Unmarshal(rawArgs[0], &dir); err != nil {
+					p.rejectJS(reqID, fmt.Sprintf("invalid folder argument: %v", err))
+					return
+				}
 			}
 			res, err := p.bridge.OpenFolder(dir)
 			if err != nil {

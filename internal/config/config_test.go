@@ -7,6 +7,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -163,7 +164,7 @@ func TestSaveAtomicOverwriteAndPermissions(t *testing.T) {
 	}
 
 	second := Default()
-	second.Theme = "dracula"
+	second.Theme = "nord"
 	second.RefreshIntervalMs = 3000
 	second.FavoritePorts = []uint32{8080, 9090}
 	if err := Save(second); err != nil {
@@ -246,5 +247,107 @@ func TestLoadOversizedConfigFallsBackToDefault(t *testing.T) {
 	want := Default()
 	if !reflect.DeepEqual(gotOversized, want) {
 		t.Fatalf("Load() on >1 MiB config = %+v, want %+v", gotOversized, want)
+	}
+}
+
+func TestRefreshDurationClampsOverflow(t *testing.T) {
+	if got := (Config{RefreshIntervalMs: math.MaxInt}).RefreshDuration(); got != MaxRefreshIntervalMs*time.Millisecond {
+		t.Errorf("RefreshDuration(math.MaxInt) = %v, want %v", got, MaxRefreshIntervalMs*time.Millisecond)
+	}
+	if got := (Config{RefreshIntervalMs: -1}).RefreshDuration(); got != MinRefreshIntervalMs*time.Millisecond {
+		t.Errorf("RefreshDuration(-1) = %v, want %v", got, MinRefreshIntervalMs*time.Millisecond)
+	}
+	if got := (Config{RefreshIntervalMs: 0}).RefreshDuration(); got != MinRefreshIntervalMs*time.Millisecond {
+		t.Errorf("RefreshDuration(0) = %v, want %v", got, MinRefreshIntervalMs*time.Millisecond)
+	}
+}
+
+func TestLoadClampsThemeFavoritesAndHotkey(t *testing.T) {
+	path := setTempConfigDir(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	favs := make([]uint32, 0, MaxFavoritePorts+10)
+	favs = append(favs, 0, 70000, 3000, 3000)
+	for p := uint32(4000); p < uint32(4000+MaxFavoritePorts+5); p++ {
+		favs = append(favs, p)
+	}
+
+	t.Run("unknown theme, invalid/duplicate/excess favorites, oversized hotkey", func(t *testing.T) {
+		raw, err := json.Marshal(map[string]any{
+			"refresh_interval_ms": MaxRefreshIntervalMs + 5000,
+			"theme":               "dracula",
+			"favorite_ports":      favs,
+			"hotkey":              strings.Repeat("K", MaxHotkeyLen+1),
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		got := Load()
+		if got.RefreshIntervalMs != MaxRefreshIntervalMs {
+			t.Errorf("RefreshIntervalMs = %d, want %d", got.RefreshIntervalMs, MaxRefreshIntervalMs)
+		}
+		if got.Theme != "tokyo-night" {
+			t.Errorf("Theme = %q, want tokyo-night", got.Theme)
+		}
+		if got.Hotkey != Default().Hotkey {
+			t.Errorf("Hotkey = %q, want default %q", got.Hotkey, Default().Hotkey)
+		}
+		if len(got.FavoritePorts) != MaxFavoritePorts {
+			t.Fatalf("len(FavoritePorts) = %d, want %d", len(got.FavoritePorts), MaxFavoritePorts)
+		}
+		if got.FavoritePorts[0] != 3000 {
+			t.Errorf("FavoritePorts[0] = %d, want 3000", got.FavoritePorts[0])
+		}
+		for _, p := range got.FavoritePorts {
+			if p < 1 || p > 65535 {
+				t.Errorf("invalid favorite port survived normalization: %d", p)
+			}
+		}
+	})
+
+	t.Run("control char hotkey falls back to default", func(t *testing.T) {
+		raw, err := json.Marshal(map[string]any{
+			"hotkey": "Ctrl+Alt+\x1bP",
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		got := Load()
+		if got.Hotkey != Default().Hotkey {
+			t.Errorf("Hotkey = %q, want default %q", got.Hotkey, Default().Hotkey)
+		}
+	})
+}
+
+func TestSaveRejectsSymlinkedConfigFile(t *testing.T) {
+	path := setTempConfigDir(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(target, []byte(`{"sentinel":true}`), 0o600); err != nil {
+		t.Fatalf("WriteFile target: %v", err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+
+	if err := Save(Default()); err == nil {
+		t.Fatal("expected Save() to reject symlinked config.json")
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("ReadFile target: %v", err)
+	}
+	if string(data) != `{"sentinel":true}` {
+		t.Fatalf("symlink target was modified: %s", string(data))
 	}
 }

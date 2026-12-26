@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -105,8 +106,14 @@ func validateAutostartPath(p string) error {
 	if strings.TrimSpace(p) == "" {
 		return errors.New("executable path cannot be empty")
 	}
+	if !utf8.ValidString(p) {
+		return errors.New("executable path contains invalid UTF-8")
+	}
+	if strings.HasSuffix(p, `\`) {
+		return errors.New("executable path cannot end with a backslash")
+	}
 	for _, r := range p {
-		if r == '"' || r < 0x20 || r == 0x7f {
+		if r == '"' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return errors.New("executable path contains invalid characters")
 		}
 	}

@@ -6,6 +6,7 @@ package tui
 
 import (
 	"github.com/maksym-t-dev/port-kill/internal/ports"
+	"github.com/maksym-t-dev/port-kill/internal/sanitize"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -218,6 +219,7 @@ func (s Styles) categoryColor(cat ports.Category) lipgloss.Color {
 }
 
 func (s Styles) CategoryBadge(cat ports.Category, tag string) string {
+	tag = sanitize.Text(tag)
 	if tag == "" {
 		return ""
 	}
@@ -225,6 +227,7 @@ func (s Styles) CategoryBadge(cat ports.Category, tag string) string {
 }
 
 func (s Styles) CategoryBadgeMax(cat ports.Category, tag string, maxWidth int) string {
+	tag = sanitize.Text(tag)
 	if tag == "" || maxWidth <= 0 {
 		return ""
 	}

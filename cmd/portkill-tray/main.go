@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/maksym-t-dev/port-kill/internal/bridge"
@@ -140,6 +141,9 @@ func openTerminalTUI() error {
 	if err != nil {
 		return err
 	}
+	if err := validateLauncherExecutable(portkillExe); err != nil {
+		return fmt.Errorf("invalid portkill executable path: %w", err)
+	}
 
 	// Prefer Windows Terminal when available and the path does not contain ';',
 	// which wt.exe interprets as a subcommand separator.
@@ -161,15 +165,49 @@ func openTerminalTUI() error {
 	return launchInNewConsole(portkillExe)
 }
 
+func validateLauncherExecutable(p string) error {
+	if p == "" || strings.TrimSpace(p) == "" {
+		return fmt.Errorf("executable path is empty")
+	}
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("executable path contains invalid UTF-8")
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return fmt.Errorf("executable path contains invalid control characters")
+		}
+	}
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//") {
+		return fmt.Errorf("UNC executable paths are not allowed")
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("executable path must be absolute")
+	}
+	return nil
+}
+
 func resolveWindowsTerminalExecutable() (string, bool) {
 	if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
-		candidate := filepath.Join(localAppData, "Microsoft", "WindowsApps", "wt.exe")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate, true
+		cleanLocal := filepath.Clean(localAppData)
+		if validateLauncherExecutable(cleanLocal) == nil {
+			candidate := filepath.Join(cleanLocal, "Microsoft", "WindowsApps", "wt.exe")
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				if resolved, symErr := filepath.EvalSymlinks(candidate); symErr == nil {
+					candidate = resolved
+				}
+				if validateLauncherExecutable(candidate) == nil {
+					return candidate, true
+				}
+			}
 		}
 	}
 	if wtPath, err := exec.LookPath("wt.exe"); err == nil {
-		return wtPath, true
+		if resolved, symErr := filepath.EvalSymlinks(wtPath); symErr == nil {
+			wtPath = resolved
+		}
+		if validateLauncherExecutable(wtPath) == nil {
+			return wtPath, true
+		}
 	}
 	return "", false
 }
@@ -182,6 +220,10 @@ func launchInNewConsole(portkillExe string) error {
 	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{portkillExe}))
 	if err != nil {
 		return fmt.Errorf("encode command line: %w", err)
+	}
+	workDir, err := windows.UTF16PtrFromString(filepath.Dir(portkillExe))
+	if err != nil {
+		return fmt.Errorf("encode working directory: %w", err)
 	}
 	title, err := windows.UTF16PtrFromString("PortKill")
 	if err != nil {
@@ -201,7 +243,7 @@ func launchInNewConsole(portkillExe string) error {
 		false,
 		windows.CREATE_NEW_CONSOLE,
 		nil,
-		nil,
+		workDir,
 		&si,
 		&pi,
 	); err != nil {
@@ -215,14 +257,29 @@ func launchInNewConsole(portkillExe string) error {
 func resolvePortKillExecutable() (string, error) {
 	if selfPath, err := os.Executable(); err == nil {
 		if resolved, symErr := filepath.EvalSymlinks(selfPath); symErr == nil {
+			if err := validateLauncherExecutable(resolved); err != nil {
+				return "", fmt.Errorf("invalid resolved executable path: %w", err)
+			}
 			selfPath = resolved
 		}
 		candidate := filepath.Join(filepath.Dir(selfPath), "portkill.exe")
 		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			if resolved, symErr := filepath.EvalSymlinks(candidate); symErr == nil {
+				candidate = resolved
+			}
+			if err := validateLauncherExecutable(candidate); err != nil {
+				return "", fmt.Errorf("invalid portkill executable path: %w", err)
+			}
 			return candidate, nil
 		}
 	}
 	if found, err := exec.LookPath("portkill.exe"); err == nil {
+		if resolved, symErr := filepath.EvalSymlinks(found); symErr == nil {
+			found = resolved
+		}
+		if err := validateLauncherExecutable(found); err != nil {
+			return "", fmt.Errorf("invalid portkill executable path: %w", err)
+		}
 		return found, nil
 	}
 	return "", fmt.Errorf("could not locate portkill.exe next to executable or in PATH")

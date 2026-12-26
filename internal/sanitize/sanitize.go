@@ -15,8 +15,15 @@ import (
 const secretPlaceholder = "***"
 
 var (
-	urlCredsRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@"'` + "`" + `]+):([^\s/@"'` + "`" + `]+)@`)
-	bearerRe   = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s"']+)`)
+	urlCredsRe          = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@?#"'` + "`" + `]*):([^\s/?#"'` + "`" + `]+)@`)
+	urlQuerySecretRe    = regexp.MustCompile(`(?i)([?&](?:password|passwd|token|access_token|refresh_token|api_key|apikey|secret|sig|auth|key)=)([^&#\s"'` + "`" + `]+)`)
+	authHeaderRe        = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+)([^\s"'` + "`" + `]+)`)
+	authDigestRe        = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization\s*:\s*digest\s+)(\S(?:\\"|[^"'` + "`" + `\r\n])*)`)
+	bearerRe            = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s"'` + "`" + `]+)`)
+	secretHeaderRe      = regexp.MustCompile(`(?i)\b((?:x-api-key|api-key|private-token|cookie)\s*:\s*)(\S(?:\\"|[^"'` + "`" + `\r\n])*)`)
+	jsonSecretRe        = regexp.MustCompile(`(?i)("(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)"\s*:\s*)"(?:[^"\\]|\\.)*"`)
+	jsonEscapedSecretRe = regexp.MustCompile(`(?i)(\\"(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\\"\s*:\s*)\\"(?:[^\\]|\\[^"])*\\"`)
+	standaloneSecretRe  = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`)
 )
 
 // secretFlags lists CLI flags (lowercased, with leading dashes stripped) whose values are secrets.
@@ -65,6 +72,32 @@ var urlValueFlags = map[string]bool{
 	"connection_string": true,
 }
 
+var secretFlagSuffixes = []string{
+	"-password",
+	"_password",
+	"-passwd",
+	"_passwd",
+	"-token",
+	"_token",
+	"-secret",
+	"_secret",
+	"-api-key",
+	"_api_key",
+	"-apikey",
+	"-passphrase",
+	"_passphrase",
+	"-access-key",
+	"_access_key",
+	"-private-key",
+	"_private_key",
+	"-signing-key",
+	"_signing_key",
+	"-encryption-key",
+	"_encryption_key",
+	"-master-key",
+	"_master_key",
+}
+
 var secretEnvSuffixes = []string{
 	"TOKEN",
 	"PASSWORD",
@@ -104,7 +137,7 @@ func Text(s string) string {
 		i += size
 
 		switch {
-		case r == '\r' || r == '\n' || r == '\t':
+		case r == '\r' || r == '\n' || r == '\t' || r == 0x2028 || r == 0x2029:
 			b.WriteByte(' ')
 		case isUnsafeControlRune(r):
 			continue
@@ -123,7 +156,14 @@ func isUnsafeControlRune(r rune) bool {
 	if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
 		return true
 	}
-	return r == 0x200E || r == 0x200F || r == 0x061C
+	if r == 0x200E || r == 0x200F || r == 0x061C {
+		return true
+	}
+	// Strip invisible formatting characters and Unicode Tag block.
+	if r == 0x00AD || r == 0x200B || r == 0x2060 || r == 0xFEFF {
+		return true
+	}
+	return r >= 0xE0000 && r <= 0xE007F
 }
 
 // MaskSecrets redacts credentials, tokens, and secret flags in command lines while
@@ -154,6 +194,10 @@ func MaskSecrets(cmdline string) string {
 		raw := cmdline[sp.start:sp.end]
 
 		if expectSecretNext {
+			if !expectURLSecretNext && sp.quote == 0 && isAuthScheme(raw) {
+				out.WriteString(raw)
+				continue
+			}
 			expectSecretNext = false
 			isURL := expectURLSecretNext
 			expectURLSecretNext = false
@@ -163,12 +207,6 @@ func MaskSecrets(cmdline string) string {
 			} else {
 				out.WriteString(wrapWithQuote(secretPlaceholder, sp.quote))
 			}
-			continue
-		}
-
-		// Handle "Authorization: Bearer <token>" inside a single quoted span.
-		if sp.quote != 0 && bearerRe.MatchString(raw) {
-			out.WriteString(bearerRe.ReplaceAllString(raw, "${1}"+secretPlaceholder))
 			continue
 		}
 
@@ -203,7 +241,7 @@ func tokenizePreservingSpans(s string) []tokenSpan {
 	n := len(s)
 	i := 0
 	for i < n {
-		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		for i < n && isWhitespaceByte(s[i]) {
 			i++
 		}
 		if i >= n {
@@ -211,10 +249,18 @@ func tokenizePreservingSpans(s string) []tokenSpan {
 		}
 		start := i
 		var quote byte
+		fallbackEnd := -1
 		for i < n {
 			c := s[i]
 			if quote != 0 {
 				if c == quote {
+					if quote == '"' && isEscapedByBackslash(s, i) {
+						if fallbackEnd == -1 && (i+1 == n || isWhitespaceByte(s[i+1])) {
+							fallbackEnd = i + 1
+						}
+						i++
+						continue
+					}
 					quote = 0
 				}
 				i++
@@ -225,19 +271,47 @@ func tokenizePreservingSpans(s string) []tokenSpan {
 				i++
 				continue
 			}
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if isWhitespaceByte(c) {
 				break
 			}
 			i++
 		}
 		end := i
+		if quote != 0 && fallbackEnd != -1 {
+			end = fallbackEnd
+			i = fallbackEnd
+		}
 		var wholeQuote byte
-		if end-start >= 2 && (s[start] == '"' || s[start] == '\'') && s[end-1] == s[start] && strings.IndexByte(s[start+1:end-1], s[start]) == -1 {
+		if end-start >= 2 && (s[start] == '"' || s[start] == '\'') && s[end-1] == s[start] && !hasUnescapedByte(s[start+1:end-1], s[start]) {
 			wholeQuote = s[start]
 		}
 		spans = append(spans, tokenSpan{start: start, end: end, quote: wholeQuote})
 	}
 	return spans
+}
+
+func isWhitespaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+func isEscapedByBackslash(s string, idx int) bool {
+	bs := 0
+	for j := idx - 1; j >= 0 && s[j] == '\\'; j-- {
+		bs++
+	}
+	return bs%2 == 1
+}
+
+func hasUnescapedByte(s string, target byte) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == target {
+			if target == '"' && isEscapedByBackslash(s, i) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func maskToken(raw string, wholeQuote byte) (rewritten string, expectNext bool, expectURLNext bool) {
@@ -246,62 +320,116 @@ func maskToken(raw string, wholeQuote byte) (rewritten string, expectNext bool, 
 		inner = raw[1 : len(raw)-1]
 	}
 
-	// Check URL credentials anywhere in unquoted/quoted token.
-	innerMasked := urlCredsRe.ReplaceAllString(inner, "${1}:"+secretPlaceholder+"@")
+	// Check Docker short env form -eKEY=VAL.
+	if strings.HasPrefix(inner, "-e") && len(inner) > 2 && inner[2] != '-' && inner[2] != '=' {
+		rest := inner[2:]
+		if eqIdx := strings.IndexByte(rest, '='); eqIdx > 0 && isValidEnvKey(rest[:eqIdx]) {
+			return wrapWithQuote("-e"+maskEnvAssignment(rest), wholeQuote), false, false
+		}
+	}
+
+	// Check JVM property form -Dprop=val.
+	if strings.HasPrefix(inner, "-D") && len(inner) > 2 {
+		rest := inner[2:]
+		if eqIdx := strings.IndexByte(rest, '='); eqIdx > 0 {
+			propPart := rest[:eqIdx]
+			valPart := rest[eqIdx+1:]
+			if isSecretPropertyKey(propPart) {
+				return wrapWithQuote("-D"+propPart+"="+maskSecretValue(valPart, isURLPropertyKey(propPart)), wholeQuote), false, false
+			}
+			return wrapWithQuote("-D"+propPart+"="+maskInlineSecrets(valPart), wholeQuote), false, false
+		}
+	}
 
 	// Check --flag=val or -longflag=val (require >= 2 chars after '-' so -p=3000 is untouched).
-	if strings.HasPrefix(innerMasked, "-") {
-		if eqIdx := strings.IndexByte(innerMasked, '='); eqIdx > 0 {
-			flagPart := innerMasked[:eqIdx]
-			valPart := innerMasked[eqIdx+1:]
+	if strings.HasPrefix(inner, "-") {
+		if eqIdx := strings.IndexByte(inner, '='); eqIdx > 0 {
+			flagPart := inner[:eqIdx]
+			valPart := inner[eqIdx+1:]
 			norm := normalizeFlagName(flagPart)
-			if norm != "" && secretFlags[norm] {
-				maskedVal := secretPlaceholder
-				if urlValueFlags[norm] && urlCredsRe.MatchString(valPart) {
-					maskedVal = urlCredsRe.ReplaceAllString(valPart, "${1}:"+secretPlaceholder+"@")
-				} else if urlValueFlags[norm] && strings.Contains(valPart, "://") && !strings.Contains(valPart, "@") {
-					// URL without embedded credentials (still keep safe, mask only if password present)
-					maskedVal = valPart
-				}
-				// Preserve inner quote if value looks like --flag="val"
-				if len(valPart) >= 2 && (valPart[0] == '"' || valPart[0] == '\'') && valPart[len(valPart)-1] == valPart[0] {
-					if maskedVal == secretPlaceholder {
-						maskedVal = string(valPart[0]) + secretPlaceholder + string(valPart[0])
-					}
-				}
-				return wrapWithQuote(flagPart+"="+maskedVal, wholeQuote), false, false
+			if norm == "env" || flagPart == "-e" {
+				return wrapWithQuote(flagPart+"="+maskEnvFlagValue(valPart), wholeQuote), false, false
 			}
-			return wrapWithQuote(innerMasked, wholeQuote), false, false
+			if isSecretFlag(norm) {
+				return wrapWithQuote(flagPart+"="+maskSecretValue(valPart, urlValueFlags[norm]), wholeQuote), false, false
+			}
+			return wrapWithQuote(flagPart+"="+maskInlineSecrets(valPart), wholeQuote), false, false
 		}
 
-		norm := normalizeFlagName(innerMasked)
-		if norm != "" && secretFlags[norm] {
+		norm := normalizeFlagName(inner)
+		if isSecretFlag(norm) {
 			return raw, true, urlValueFlags[norm]
 		}
-		return wrapWithQuote(innerMasked, wholeQuote), false, false
+		return wrapWithQuote(maskInlineSecrets(inner), wholeQuote), false, false
 	}
 
 	// Check env-style KEY=VAL assignment.
-	if eqIdx := strings.IndexByte(innerMasked, '='); eqIdx > 0 {
-		keyPart := innerMasked[:eqIdx]
-		valPart := innerMasked[eqIdx+1:]
+	if eqIdx := strings.IndexByte(inner, '='); eqIdx > 0 {
+		keyPart := inner[:eqIdx]
+		valPart := inner[eqIdx+1:]
 		if isValidEnvKey(keyPart) && isSecretEnvKey(keyPart) {
-			maskedVal := secretPlaceholder
-			if urlValueFlags[strings.ToLower(keyPart)] {
-				if urlCredsRe.MatchString(valPart) {
-					maskedVal = urlCredsRe.ReplaceAllString(valPart, "${1}:"+secretPlaceholder+"@")
-				} else if strings.Contains(valPart, "://") && !strings.Contains(valPart, "@") {
-					maskedVal = valPart
-				}
-			}
-			if len(valPart) >= 2 && (valPart[0] == '"' || valPart[0] == '\'') && valPart[len(valPart)-1] == valPart[0] && maskedVal == secretPlaceholder {
-				maskedVal = string(valPart[0]) + secretPlaceholder + string(valPart[0])
-			}
-			return wrapWithQuote(keyPart+"="+maskedVal, wholeQuote), false, false
+			return wrapWithQuote(keyPart+"="+maskSecretValue(valPart, urlValueFlags[strings.ToLower(keyPart)]), wholeQuote), false, false
 		}
 	}
 
-	return wrapWithQuote(innerMasked, wholeQuote), false, false
+	return wrapWithQuote(maskInlineSecrets(inner), wholeQuote), false, false
+}
+
+func maskInlineSecrets(s string) string {
+	s = maskURLParts(s)
+	s = authHeaderRe.ReplaceAllString(s, "${1}"+secretPlaceholder)
+	s = authDigestRe.ReplaceAllString(s, "${1}"+secretPlaceholder)
+	s = bearerRe.ReplaceAllString(s, "${1}"+secretPlaceholder)
+	s = secretHeaderRe.ReplaceAllString(s, "${1}"+secretPlaceholder)
+	s = jsonSecretRe.ReplaceAllString(s, `${1}"`+secretPlaceholder+`"`)
+	s = jsonEscapedSecretRe.ReplaceAllString(s, `${1}\"`+secretPlaceholder+`\"`)
+	s = standaloneSecretRe.ReplaceAllString(s, secretPlaceholder)
+	return s
+}
+
+func maskURLParts(s string) string {
+	s = urlCredsRe.ReplaceAllString(s, "${1}:"+secretPlaceholder+"@")
+	s = urlQuerySecretRe.ReplaceAllString(s, "${1}"+secretPlaceholder)
+	return s
+}
+
+func maskSecretValue(origVal string, allowURLPreserve bool) string {
+	quote := byte(0)
+	inner := origVal
+	if len(origVal) >= 2 && (origVal[0] == '"' || origVal[0] == '\'') && origVal[len(origVal)-1] == origVal[0] {
+		quote = origVal[0]
+		inner = origVal[1 : len(origVal)-1]
+	}
+	if allowURLPreserve {
+		if urlCredsRe.MatchString(inner) || urlQuerySecretRe.MatchString(inner) {
+			return wrapWithQuote(maskURLParts(inner), quote)
+		}
+		if strings.Contains(inner, "://") && !strings.Contains(inner, "@") {
+			return origVal
+		}
+	}
+	return wrapWithQuote(secretPlaceholder, quote)
+}
+
+func maskEnvFlagValue(rawVal string) string {
+	quote := byte(0)
+	inner := rawVal
+	if len(rawVal) >= 2 && (rawVal[0] == '"' || rawVal[0] == '\'') && rawVal[len(rawVal)-1] == rawVal[0] {
+		quote = rawVal[0]
+		inner = rawVal[1 : len(rawVal)-1]
+	}
+	return wrapWithQuote(maskEnvAssignment(inner), quote)
+}
+
+func maskEnvAssignment(inner string) string {
+	if eqIdx := strings.IndexByte(inner, '='); eqIdx > 0 {
+		keyPart := inner[:eqIdx]
+		valPart := inner[eqIdx+1:]
+		if isValidEnvKey(keyPart) && isSecretEnvKey(keyPart) {
+			return keyPart + "=" + maskSecretValue(valPart, urlValueFlags[strings.ToLower(keyPart)])
+		}
+	}
+	return maskInlineSecrets(inner)
 }
 
 func maskURLSecretValue(raw string, wholeQuote byte) string {
@@ -309,13 +437,75 @@ func maskURLSecretValue(raw string, wholeQuote byte) string {
 	if wholeQuote != 0 && len(raw) >= 2 {
 		inner = raw[1 : len(raw)-1]
 	}
-	if urlCredsRe.MatchString(inner) {
-		return wrapWithQuote(urlCredsRe.ReplaceAllString(inner, "${1}:"+secretPlaceholder+"@"), wholeQuote)
+	if urlCredsRe.MatchString(inner) || urlQuerySecretRe.MatchString(inner) {
+		return wrapWithQuote(maskURLParts(inner), wholeQuote)
 	}
 	if strings.Contains(inner, "://") && !strings.Contains(inner, "@") {
 		return raw
 	}
 	return wrapWithQuote(secretPlaceholder, wholeQuote)
+}
+
+func isAuthScheme(s string) bool {
+	switch strings.ToLower(s) {
+	case "bearer", "basic", "token", "digest":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSecretFlag(norm string) bool {
+	if norm == "" {
+		return false
+	}
+	if secretFlags[norm] {
+		return true
+	}
+	if len(norm) < 3 {
+		return false
+	}
+	if norm == "port" || norm == "https" || strings.HasPrefix(norm, "tls-") || strings.HasPrefix(norm, "tls_") {
+		return false
+	}
+	for _, sfx := range secretFlagSuffixes {
+		if strings.HasSuffix(norm, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretPropertyKey(prop string) bool {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(prop, ".", "_"), "-", "_")
+	if isSecretEnvKey(normalized) {
+		return true
+	}
+	lower := strings.ToLower(prop)
+	for _, sfx := range []string{
+		"password",
+		"passwd",
+		"passphrase",
+		"secret",
+		"token",
+		"apikey",
+		"accesskey",
+		"privatekey",
+		"secretkey",
+		"signingkey",
+		"encryptionkey",
+		"masterkey",
+	} {
+		if strings.HasSuffix(lower, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isURLPropertyKey(prop string) bool {
+	lower := strings.ToLower(prop)
+	return strings.HasSuffix(lower, "url") || strings.HasSuffix(lower, "dsn") || strings.HasSuffix(lower, "uri")
 }
 
 func normalizeFlagName(flag string) string {

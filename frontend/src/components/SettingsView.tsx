@@ -141,6 +141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           onChange={(e) => setDraft((prev) => ({ ...prev, hotkey: e.target.value }))}
           placeholder="Custom shortcut (e.g. Ctrl+Alt+Shift+P or empty to disable)"
           aria-label="Custom global hotkey"
+          maxLength={128}
           spellCheck={false}
         />
       </section>

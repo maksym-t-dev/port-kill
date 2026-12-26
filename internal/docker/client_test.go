@@ -250,6 +250,57 @@ func TestLookupPublishedPorts_HTTPErrorAndInvalidJSON(t *testing.T) {
 			t.Fatal("expected error for invalid JSON")
 		}
 	})
+
+	t.Run("redirect 302 is not followed", func(t *testing.T) {
+		var targetHits atomic.Int32
+		ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				targetHits.Add(1)
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			http.Redirect(w, r, "/redirected", http.StatusFound)
+		}))
+		client := NewClientWithDialer(ln.Dial, nil)
+		_, err := client.LookupPublishedPorts(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "302") {
+			t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target must not be fetched, hits=%d", targetHits.Load())
+		}
+	})
+
+	t.Run("non-200 error snippet sanitized of ANSI/OSC/BiDi", func(t *testing.T) {
+		ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("boom\x1b[31m\x1b]0;EvilTitle\x07\u202Emsg"))
+		}))
+		client := NewClientWithDialer(ln.Dial, nil)
+		_, err := client.LookupPublishedPorts(context.Background())
+		if err == nil {
+			t.Fatal("expected error for HTTP 500")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "\x1b") || strings.Contains(msg, "EvilTitle") || strings.Contains(msg, "\u202E") {
+			t.Fatalf("expected ANSI/OSC/BiDi stripped from error snippet, got %q", msg)
+		}
+		if !strings.Contains(msg, "boommsg") {
+			t.Fatalf("expected sanitized snippet text preserved, got %q", msg)
+		}
+	})
+
+	t.Run("response exceeding 4 MiB rejected", func(t *testing.T) {
+		oversized := `[{"Id":"` + strings.Repeat("a", maxResponseBytes+1) + `"}]`
+		ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(oversized))
+		}))
+		client := NewClientWithDialer(ln.Dial, nil)
+		if _, err := client.LookupPublishedPorts(context.Background()); err == nil {
+			t.Fatal("expected response exceeding 4 MiB to be rejected")
+		}
+	})
 }
 
 func TestLookupPublishedPorts_Timeout400ms(t *testing.T) {
@@ -633,9 +684,17 @@ func TestResolveDockerHost(t *testing.T) {
 		{name: "colon rejected", input: "npipe:////./pipe/docker:stream", wantErr: true},
 		{name: "question mark rejected", input: "npipe:////./pipe/docker?query=1", wantErr: true},
 		{name: "asterisk rejected", input: "npipe:////./pipe/docker*", wantErr: true},
+		{name: "percent rejected", input: "npipe:////./pipe/docker%2e%2e", wantErr: true},
+		{name: "less than rejected", input: "npipe:////./pipe/docker<bad", wantErr: true},
+		{name: "greater than rejected", input: "npipe:////./pipe/docker>bad", wantErr: true},
+		{name: "double quote rejected", input: `npipe:////./pipe/docker"bad`, wantErr: true},
+		{name: "pipe char rejected", input: "npipe:////./pipe/docker|bad", wantErr: true},
 		{name: "null control char rejected", input: "npipe:////./pipe/docker\x00engine", wantErr: true},
 		{name: "del control char rejected", input: "npipe:////./pipe/docker\x7fengine", wantErr: true},
 		{name: "newline control char rejected", input: "npipe:////./pipe/docker\nengine", wantErr: true},
+		{name: "c1 control char rejected", input: "npipe:////./pipe/docker\u0085engine", wantErr: true},
+		{name: "bidi control char rejected", input: "npipe:////./pipe/docker\u202Eengine", wantErr: true},
+		{name: "invalid utf8 rejected", input: "npipe:////./pipe/docker\xffengine", wantErr: true},
 		{name: "missing scheme", input: `\\.\pipe\docker_engine`, wantErr: true},
 	}
 

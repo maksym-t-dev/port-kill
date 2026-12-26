@@ -8,22 +8,48 @@ package opener
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 )
 
 func openURLOS(validURL string) error {
 	if runtime.GOOS == "darwin" {
-		return launchDetached("open", "--", validURL)
+		return launchDetached("/usr/bin/open", "--", validURL)
 	}
-	return launchDetached("xdg-open", validURL)
+	bin, err := resolveXdgOpen()
+	if err != nil {
+		return err
+	}
+	return launchDetached(bin, validURL)
 }
 
 func openFolderOS(cleanDir string) error {
 	if runtime.GOOS == "darwin" {
-		return launchDetached("open", "-a", "Finder", "--", cleanDir)
+		return launchDetached("/usr/bin/open", "-a", "Finder", "--", cleanDir)
 	}
-	return launchDetached("xdg-open", cleanDir)
+	bin, err := resolveXdgOpen()
+	if err != nil {
+		return err
+	}
+	return launchDetached(bin, cleanDir)
+}
+
+func resolveXdgOpen() (string, error) {
+	const systemXdgOpen = "/usr/bin/xdg-open"
+	if info, err := os.Stat(systemXdgOpen); err == nil && !info.IsDir() {
+		return systemXdgOpen, nil
+	}
+	found, err := exec.LookPath("xdg-open")
+	if err != nil {
+		return "", fmt.Errorf("failed to locate xdg-open: %w", err)
+	}
+	clean := filepath.Clean(found)
+	if !filepath.IsAbs(clean) || isUNCPath(clean) || hasControlChars(clean) {
+		return "", fmt.Errorf("invalid xdg-open path: %q", found)
+	}
+	return clean, nil
 }
 
 func launchDetached(bin string, args ...string) error {

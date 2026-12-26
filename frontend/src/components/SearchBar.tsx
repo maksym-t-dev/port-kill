@@ -37,6 +37,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           placeholder={placeholder}
           title={SEARCH_TOOLTIP}
           aria-label="Filter active ports"
+          maxLength={256}
           spellCheck={false}
           autoComplete="off"
         />

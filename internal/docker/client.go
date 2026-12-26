@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/maksym-t-dev/port-kill/internal/ports"
 	"github.com/maksym-t-dev/port-kill/internal/sanitize"
@@ -30,7 +31,10 @@ const (
 	dockerContainersURL = "http://docker/containers/json"
 	requestTimeout      = 400 * time.Millisecond
 	cacheTTL            = 4 * time.Second
-	maxResponseBytes    = 16 << 20 // 16 MiB safety bound for /containers/json
+	maxResponseBytes    = 4 << 20 // 4 MiB safety bound for /containers/json
+	maxContainers       = 2048
+	maxPortMappings     = 8192
+	maxFieldRunes       = 256
 )
 
 var backoffSchedule = []time.Duration{
@@ -96,6 +100,9 @@ func NewClientWithDialer(dialFn func(context.Context) (net.Conn, error), nowFn f
 	return &Client{
 		httpClient: &http.Client{
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		now: nowFn,
 	}
@@ -159,7 +166,7 @@ func (c *Client) runSingleFlight(call *inFlight) {
 	)
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("docker lookup panic: %v", r)
+			err = fmt.Errorf("docker lookup panic: %s", sanitize.Text(fmt.Sprintf("%v", r)))
 		}
 
 		c.mu.Lock()
@@ -206,7 +213,7 @@ func (c *Client) fetchPublishedPorts(ctx context.Context) (map[ports.ContainerPo
 
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := strings.TrimSpace(string(snippet))
+		msg := strings.TrimSpace(sanitize.Text(string(snippet)))
 		if msg != "" {
 			return nil, fmt.Errorf("docker API returned status %d: %s", resp.StatusCode, msg)
 		}
@@ -237,27 +244,52 @@ type apiContainerPort struct {
 
 func buildContainerPortMap(containers []apiContainer) map[ports.ContainerPortKey]ports.ContainerInfo {
 	out := make(map[ports.ContainerPortKey]ports.ContainerInfo)
+	if len(containers) > maxContainers {
+		containers = containers[:maxContainers]
+	}
+	mappings := 0
 	for _, ctr := range containers {
+		if mappings >= maxPortMappings {
+			break
+		}
 		shortID := sanitize.Text(shortenContainerID(sanitize.Text(ctr.ID)))
-		name := sanitize.Text(normalizeContainerName(ctr.Names, shortID))
+		name := truncateRunes(sanitize.Text(normalizeContainerName(ctr.Names, shortID)), maxFieldRunes)
 		info := ports.ContainerInfo{
 			ID:    shortID,
 			Name:  name,
-			Image: sanitize.Text(ctr.Image),
+			Image: truncateRunes(sanitize.Text(ctr.Image), maxFieldRunes),
 		}
 		for _, p := range ctr.Ports {
+			if mappings >= maxPortMappings {
+				break
+			}
 			if p.PublicPort == 0 {
 				continue
 			}
 			key := ports.ContainerPortKey{
 				Protocol: normalizeProtocol(p.Type),
 				Port:     uint32(p.PublicPort),
-				HostIP:   strings.TrimSpace(sanitize.Text(p.IP)),
+				HostIP:   truncateRunes(strings.TrimSpace(sanitize.Text(p.IP)), maxFieldRunes),
 			}
 			out[key] = info
+			mappings++
 		}
 	}
 	return out
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
 }
 
 func shortenContainerID(id string) string {
@@ -306,8 +338,16 @@ func cloneContainerMap(src map[ports.ContainerPortKey]ports.ContainerInfo) map[p
 }
 
 func containsControlChar(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return true
+		}
+		i += size
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C {
 			return true
 		}
 	}
@@ -381,7 +421,7 @@ func resolveWindowsPipePath(dockerHost string) (string, error) {
 	}
 
 	afterScheme := rest[2:]
-	if strings.ContainsAny(afterScheme, ":?*") {
+	if strings.ContainsAny(afterScheme, `:?*%<>"|`) {
 		return "", fmt.Errorf("invalid npipe DOCKER_HOST %q: contains forbidden characters", dockerHost)
 	}
 

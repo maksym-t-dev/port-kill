@@ -135,6 +135,26 @@ func TestParseHotkey_Invalid(t *testing.T) {
 			t.Fatalf("ParseHotkey(%q) expected error, got nil", input)
 		}
 	}
+
+	t.Run("rejects oversized input without echoing raw string", func(t *testing.T) {
+		marker := "UNIQUE_RAW_HOTKEY_MARKER"
+		oversized := "Ctrl+Alt+" + marker + strings.Repeat("X", maxHotkeyLen)
+		_, _, err := ParseHotkey(oversized)
+		if err == nil {
+			t.Fatal("expected error for >128 byte hotkey input")
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("error must not echo raw oversized hotkey input: %v", err)
+		}
+	})
+
+	t.Run("rejects control chars", func(t *testing.T) {
+		for _, input := range []string{"Ctrl+Alt+\x1bP", "Ctrl+Alt+\x00P", "Ctrl+Alt+\u0085P", "Ctrl+Alt+\x7fP"} {
+			if _, _, err := ParseHotkey(input); err == nil {
+				t.Fatalf("ParseHotkey(%q) expected error for control char", input)
+			}
+		}
+	})
 }
 
 func TestApplyHotkey_UnblocksOnClose(t *testing.T) {
@@ -336,6 +356,9 @@ func TestFormatAutostartCommand(t *testing.T) {
 			"C:\\bad\ttab\\portkill-tray.exe",
 			"C:\\bad\x00nul\\portkill-tray.exe",
 			"C:\\bad\x7fdel\\portkill-tray.exe",
+			`C:\bad\trailing\`,
+			"C:\\bad\u0085c1\\portkill-tray.exe",
+			"C:\\bad\u009bc1\\portkill-tray.exe",
 		}
 		for _, input := range invalids {
 			if got, err := formatAutostartCommand(input); err == nil {

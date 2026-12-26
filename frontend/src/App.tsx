@@ -192,14 +192,34 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeTab === "settings" || !isWindowVisible) return;
-    void fetchPorts(activeTab);
+    let cancelled = false;
+    let timerId: number | null = null;
+    const intervalMs = Math.min(
+      60000,
+      Math.max(500, settings.refresh_interval_ms || 1500)
+    );
 
-    const intervalMs = Math.max(500, settings.refresh_interval_ms || 1500);
-    const id = window.setInterval(() => {
-      void fetchPorts(activeTab);
-    }, intervalMs);
+    const poll = async () => {
+      try {
+        await fetchPorts(activeTab);
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => {
+            void poll();
+          }, intervalMs);
+        }
+      }
+    };
 
-    return () => window.clearInterval(id);
+    void poll();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
   }, [activeTab, isWindowVisible, settings.refresh_interval_ms, fetchPorts]);
 
   // Block default browser interactions inside WebView2 without affecting text inputs
@@ -241,7 +261,7 @@ export const App: React.FC = () => {
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) {
+      if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
       }
     };

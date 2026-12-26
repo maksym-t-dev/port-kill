@@ -7,13 +7,17 @@
 package desktop
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	// DefaultHotkey is the default global hotkey used to toggle the PortKill popover.
 	DefaultHotkey = "Ctrl+Alt+Shift+P"
+
+	maxHotkeyLen = 128
 
 	// Carbon Event Manager modifier masks (from Carbon/HIToolbox Events.h).
 	carbonCmdKey     uint32 = 1 << 8  // cmdKey (0x0100)
@@ -129,6 +133,17 @@ var carbonVirtualKeys = map[string]carbonKeyEntry{
 // ParseHotkey parses a hotkey string such as "Ctrl+Alt+Shift+P", "Cmd+Shift+P", or "none".
 // When disabled ("", "none", "off", "disabled"), enabled is false and err is nil.
 func ParseHotkey(raw string) (spec HotkeySpec, enabled bool, err error) {
+	if len(raw) > maxHotkeyLen {
+		return HotkeySpec{}, false, errors.New("invalid hotkey: exceeds maximum length")
+	}
+	if !utf8.ValidString(raw) {
+		return HotkeySpec{}, false, errors.New("invalid hotkey: contains invalid UTF-8")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return HotkeySpec{}, false, errors.New("invalid hotkey: contains control characters")
+		}
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" ||
 		strings.EqualFold(trimmed, "none") ||

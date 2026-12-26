@@ -7,6 +7,8 @@ package main
 import (
 	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/maksym-t-dev/port-kill/internal/cli"
 	"github.com/maksym-t-dev/port-kill/internal/config"
@@ -40,5 +42,8 @@ func main() {
 		},
 	}
 
-	os.Exit(runner.Run(context.Background(), os.Args[1:]))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	os.Exit(runner.Run(ctx, os.Args[1:]))
 }

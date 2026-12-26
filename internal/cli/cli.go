@@ -312,6 +312,7 @@ func sanitizeListEntries(entries []ports.PortEntry, showSecrets, stripANSI bool)
 		}
 		if stripANSI {
 			out[i].Protocol = ports.Protocol(sanitize.Text(string(out[i].Protocol)))
+			out[i].Family = sanitize.Text(out[i].Family)
 			out[i].LocalAddr = sanitize.Text(out[i].LocalAddr)
 			out[i].RemoteAddr = sanitize.Text(out[i].RemoteAddr)
 			out[i].Status = sanitize.Text(out[i].Status)
@@ -320,8 +321,10 @@ func sanitizeListEntries(entries []ports.PortEntry, showSecrets, stripANSI bool)
 			out[i].Cmdline = sanitize.Text(out[i].Cmdline)
 			out[i].Exe = sanitize.Text(out[i].Exe)
 			out[i].Cwd = sanitize.Text(out[i].Cwd)
+			out[i].Username = sanitize.Text(out[i].Username)
 			out[i].Tag = sanitize.Text(out[i].Tag)
 			out[i].SystemReason = sanitize.Text(out[i].SystemReason)
+			out[i].ContainerID = sanitize.Text(out[i].ContainerID)
 			out[i].ContainerName = sanitize.Text(out[i].ContainerName)
 			out[i].ContainerImage = sanitize.Text(out[i].ContainerImage)
 		}
@@ -367,7 +370,7 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	for _, raw := range rawPorts {
 		p, ok := parsePortArg(raw)
 		if !ok {
-			fmt.Fprintf(r.Err, "invalid port %q (must be 1-65535)\n", raw)
+			fmt.Fprintf(r.Err, "invalid port %q (must be 1-65535)\n", sanitize.Text(raw))
 			return 2
 		}
 		if !targetPorts[p] {
@@ -383,12 +386,26 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	}
 
 	var matched []ports.PortEntry
-	seenPID := make(map[int32]bool)
+	idxByPID := make(map[int32]int)
 	for _, e := range entries {
-		if targetPorts[e.Port] && !seenPID[e.PID] {
-			seenPID[e.PID] = true
-			matched = append(matched, e)
+		if !targetPorts[e.Port] {
+			continue
 		}
+		if idx, exists := idxByPID[e.PID]; exists {
+			cur := &matched[idx]
+			cur.IsSystem = cur.IsSystem || e.IsSystem
+			cur.ContainerHost = cur.ContainerHost || e.ContainerHost
+			cur.AccessDenied = cur.AccessDenied || e.AccessDenied
+			if cur.SystemReason == "" && e.SystemReason != "" {
+				cur.SystemReason = e.SystemReason
+			}
+			if cur.CreateTime <= 0 && e.CreateTime > 0 {
+				cur.CreateTime = e.CreateTime
+			}
+			continue
+		}
+		idxByPID[e.PID] = len(matched)
+		matched = append(matched, e)
 	}
 
 	if len(matched) == 0 {
@@ -433,7 +450,15 @@ func (r *Runner) runKill(ctx context.Context, args []string) int {
 	exitCode := 0
 	for _, e := range matched {
 		procName := sanitize.Text(e.ProcessName)
-		res := r.Killer.Kill(ctx, e.PID, mode)
+		var res process.KillResult
+		if sk, ok := r.Killer.(process.SafeKiller); ok {
+			res = sk.KillWithOptions(ctx, e.PID, process.KillOptions{
+				Mode:               mode,
+				ExpectedCreateTime: e.CreateTime,
+			})
+		} else {
+			res = r.Killer.Kill(ctx, e.PID, mode)
+		}
 		if res.Err != nil {
 			fmt.Fprintf(r.Err, "✗ Failed to kill %s (PID %d) on :%d: %s\n", procName, e.PID, e.Port, sanitize.Text(res.Err.Error()))
 			exitCode = 1
@@ -482,6 +507,9 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 		fmt.Fprintln(r.Err, "--timeout and --interval must be positive durations")
 		return 2
 	}
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
 
 	rawPort, ok := resolveWaitPortArg(portFlag, fs.Args(), r.Err)
 	if !ok {
@@ -489,7 +517,7 @@ func (r *Runner) runWait(ctx context.Context, args []string) int {
 	}
 	port, ok := parsePortArg(rawPort)
 	if !ok {
-		fmt.Fprintf(r.Err, "invalid port %q (must be 1-65535)\n", rawPort)
+		fmt.Fprintf(r.Err, "invalid port %q (must be 1-65535)\n", sanitize.Text(rawPort))
 		return 2
 	}
 
