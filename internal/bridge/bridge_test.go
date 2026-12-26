@@ -24,18 +24,23 @@ import (
 )
 
 type mockScanner struct {
+	mu       sync.Mutex
 	entries  []ports.PortEntry
 	err      error
 	lastOpts ports.ScanOptions
 }
 
 func (m *mockScanner) Scan(_ context.Context, opts ports.ScanOptions) ([]ports.PortEntry, error) {
+	m.mu.Lock()
 	m.lastOpts = opts
-	if m.err != nil {
-		return nil, m.err
+	err := m.err
+	entries := m.entries
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	out := make([]ports.PortEntry, 0, len(m.entries))
-	for _, e := range m.entries {
+	out := make([]ports.PortEntry, 0, len(entries))
+	for _, e := range entries {
 		if !opts.IncludeAll && !e.IsListening() {
 			continue
 		}
@@ -50,13 +55,16 @@ type killCall struct {
 }
 
 type mockKiller struct {
+	mu     sync.Mutex
 	calls  []killCall
 	result process.KillResult
 }
 
 func (m *mockKiller) Kill(_ context.Context, pid int32, mode process.KillMode) process.KillResult {
+	m.mu.Lock()
 	m.calls = append(m.calls, killCall{pid: pid, mode: mode})
 	res := m.result
+	m.mu.Unlock()
 	res.PID = pid
 	if res.KilledCount == 0 && res.Err == nil {
 		res.KilledCount = 1
@@ -75,8 +83,10 @@ type mockSafeKiller struct {
 }
 
 func (m *mockSafeKiller) KillWithOptions(_ context.Context, pid int32, opts process.KillOptions) process.KillResult {
+	m.mu.Lock()
 	m.safeCalls = append(m.safeCalls, safeKillCall{pid: pid, opts: opts})
 	res := m.result
+	m.mu.Unlock()
 	res.PID = pid
 	if res.KilledCount == 0 && res.Err == nil {
 		res.KilledCount = 1

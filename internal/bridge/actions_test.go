@@ -593,7 +593,10 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 
 	t.Run("opens valid directory and passes cleaned path", func(t *testing.T) {
 		tmp := t.TempDir()
-		cleanTmp := filepath.Clean(tmp)
+		resolvedTmp := filepath.Clean(tmp)
+		if r, err := filepath.EvalSymlinks(tmp); err == nil {
+			resolvedTmp = filepath.Clean(r)
+		}
 
 		var gotDirs []string
 		scanner := &mockScanner{
@@ -622,11 +625,11 @@ func TestOpenFolder_ValidationSuccessAndHookError(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenFolder unexpected Go error: %v", err)
 		}
-		if !resp.Success || resp.Error != "" || resp.Message != "Opened "+cleanTmp {
+		if !resp.Success || resp.Error != "" || resp.Message != "Opened "+resolvedTmp {
 			t.Fatalf("unexpected ActionResponse: %+v", resp)
 		}
-		if len(gotDirs) != 1 || gotDirs[0] != cleanTmp {
-			t.Fatalf("expected cleaned path %q passed to hook, got %#v", cleanTmp, gotDirs)
+		if len(gotDirs) != 1 || gotDirs[0] != resolvedTmp {
+			t.Fatalf("expected cleaned resolved path %q passed to hook, got %#v", resolvedTmp, gotDirs)
 		}
 	})
 

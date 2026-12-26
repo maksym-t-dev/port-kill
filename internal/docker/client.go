@@ -5,6 +5,7 @@
 package docker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -220,10 +221,21 @@ func (c *Client) fetchPublishedPorts(ctx context.Context) (map[ports.ContainerPo
 		return nil, fmt.Errorf("docker API returned status %d", resp.StatusCode)
 	}
 
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read docker containers: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("docker containers response exceeds %d byte limit", maxResponseBytes)
+	}
+
 	var containers []apiContainer
-	dec := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	if err := dec.Decode(&containers); err != nil {
 		return nil, fmt.Errorf("decode docker containers: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("decode docker containers: unexpected trailing data")
 	}
 
 	return buildContainerPortMap(containers), nil

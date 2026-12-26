@@ -162,7 +162,16 @@ func TestEnsurePrivateDirAndSocketFallbackDarwin(t *testing.T) {
 		}
 	}
 
-	shortDir := filepath.Join(tmp, "pk")
+	shortDir, err := os.MkdirTemp("/tmp", "pk-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(shortDir)
+	})
+	if len(filepath.Join(shortDir, instanceSockFileName)) >= 100 {
+		t.Fatalf("expected shortDir socket path < 100 bytes, got %q", filepath.Join(shortDir, instanceSockFileName))
+	}
 	shortSock := instanceSocketPath(shortDir)
 	if shortSock != filepath.Join(shortDir, instanceSockFileName) {
 		t.Fatalf("expected short socket path %q, got %q", filepath.Join(shortDir, instanceSockFileName), shortSock)

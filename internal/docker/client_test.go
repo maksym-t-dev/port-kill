@@ -301,6 +301,29 @@ func TestLookupPublishedPorts_HTTPErrorAndInvalidJSON(t *testing.T) {
 			t.Fatal("expected response exceeding 4 MiB to be rejected")
 		}
 	})
+
+	t.Run("empty array with trailing oversized body rejected", func(t *testing.T) {
+		oversizedTail := "[]" + strings.Repeat(" ", maxResponseBytes+1)
+		ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(oversizedTail))
+		}))
+		client := NewClientWithDialer(ln.Dial, nil)
+		if _, err := client.LookupPublishedPorts(context.Background()); err == nil {
+			t.Fatal("expected [] with >4 MiB trailing body to be rejected")
+		}
+	})
+
+	t.Run("unexpected trailing JSON token rejected", func(t *testing.T) {
+		ln, _ := startTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[] {"extra":1}`))
+		}))
+		client := NewClientWithDialer(ln.Dial, nil)
+		if _, err := client.LookupPublishedPorts(context.Background()); err == nil {
+			t.Fatal("expected trailing JSON token after [] to be rejected")
+		}
+	})
 }
 
 func TestLookupPublishedPorts_Timeout400ms(t *testing.T) {

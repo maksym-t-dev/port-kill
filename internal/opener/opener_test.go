@@ -175,12 +175,16 @@ func TestValidateHTTPURL(t *testing.T) {
 
 func TestValidateFolder(t *testing.T) {
 	dir := t.TempDir()
+	wantDir := filepath.Clean(dir)
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		wantDir = filepath.Clean(r)
+	}
 	got, err := ValidateFolder(dir)
 	if err != nil {
 		t.Fatalf("ValidateFolder(%q) unexpected error: %v", dir, err)
 	}
-	if got != filepath.Clean(dir) {
-		t.Fatalf("ValidateFolder() = %q, want %q", got, filepath.Clean(dir))
+	if got != wantDir {
+		t.Fatalf("ValidateFolder() = %q, want %q", got, wantDir)
 	}
 
 	filePath := filepath.Join(dir, "sample.txt")
